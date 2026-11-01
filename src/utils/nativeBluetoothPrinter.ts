@@ -7,9 +7,10 @@ export interface PairedDevice {
 }
 
 export interface BluetoothPrinterPluginInterface {
-  listPairedDevices(): Promise<{ devices: PairedDevice[] }>;
+  listPairedDevices(): Promise<{ devices: PairedDevice[]; bluetoothEnabled?: boolean; error?: string }>;
   printRaw(options: { address: string; data: string }): Promise<{ success: boolean; message?: string }>;
   printDocument(options: { html: string; title?: string }): Promise<{ success: boolean }>;
+  openBluetoothSettings(): Promise<{ success: boolean }>;
 }
 
 export const NativeBluetoothPrinter = registerPlugin<BluetoothPrinterPluginInterface>('BluetoothPrinter');

@@ -5,6 +5,7 @@ import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothSocket;
 import android.content.Context;
+import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.print.PrintAttributes;
@@ -52,9 +53,6 @@ public class BluetoothPrinterPlugin extends Plugin {
     // Standard Bluetooth Serial Port Profile (SPP) RFCOMM UUID
     private static final UUID SPP_UUID = UUID.fromString("00001101-0000-1000-8000-00805F9B34FB");
 
-    private BluetoothSocket activeSocket = null;
-    private String activeAddress = null;
-
     private boolean checkBluetoothPermissions() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             return getActivity().checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED;
@@ -72,12 +70,20 @@ public class BluetoothPrinterPlugin extends Plugin {
         try {
             BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
             if (adapter == null) {
-                call.reject("Bluetooth is not supported on this device.");
+                JSObject ret = new JSObject();
+                ret.put("devices", new JSArray());
+                ret.put("bluetoothEnabled", false);
+                ret.put("error", "Bluetooth hardware is not supported on this device.");
+                call.resolve(ret);
                 return;
             }
 
             if (!adapter.isEnabled()) {
-                call.reject("Bluetooth is disabled. Please turn on Bluetooth in settings.");
+                JSObject ret = new JSObject();
+                ret.put("devices", new JSArray());
+                ret.put("bluetoothEnabled", false);
+                ret.put("error", "Bluetooth is turned off in Android settings.");
+                call.resolve(ret);
                 return;
             }
 
@@ -97,6 +103,7 @@ public class BluetoothPrinterPlugin extends Plugin {
 
             JSObject ret = new JSObject();
             ret.put("devices", devicesArray);
+            ret.put("bluetoothEnabled", true);
             call.resolve(ret);
         } catch (SecurityException se) {
             call.reject("Bluetooth permission denied by system: " + se.getMessage());
@@ -115,14 +122,26 @@ public class BluetoothPrinterPlugin extends Plugin {
     }
 
     @PluginMethod
+    public void openBluetoothSettings(PluginCall call) {
+        try {
+            Intent intent = new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            getActivity().startActivity(intent);
+            call.resolve(new JSObject().put("success", true));
+        } catch (Exception e) {
+            call.reject("Could not open Bluetooth settings: " + e.getMessage());
+        }
+    }
+
+    @PluginMethod
     public void printRaw(PluginCall call) {
         if (!checkBluetoothPermissions()) {
             requestPermissionForAlias("bluetoothConnect", call, "printRawCallback");
             return;
         }
 
-        String address = call.getString("address");
-        String base64Data = call.getString("data");
+        final String address = call.getString("address");
+        final String base64Data = call.getString("data");
 
         if (address == null || address.isEmpty()) {
             call.reject("Printer Bluetooth MAC address is required.");
@@ -134,58 +153,117 @@ public class BluetoothPrinterPlugin extends Plugin {
             return;
         }
 
-        BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
-        if (adapter == null || !adapter.isEnabled()) {
-            call.reject("Bluetooth is not available or disabled.");
+        final BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+        if (adapter == null) {
+            call.reject("Bluetooth is not supported on this device.");
+            return;
+        }
+        if (!adapter.isEnabled()) {
+            call.reject("Bluetooth is turned off in Android settings. Please turn on Bluetooth.");
             return;
         }
 
-        BluetoothSocket socket = null;
-        try {
-            byte[] bytesToPrint = Base64.decode(base64Data, Base64.DEFAULT);
-            BluetoothDevice device = adapter.getRemoteDevice(address.trim());
-
-            adapter.cancelDiscovery();
-
+        // Run connection and print in background thread to prevent ANR / UI freezing
+        new Thread(() -> {
+            BluetoothSocket socket = null;
             try {
-                socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
-                socket.connect();
-            } catch (Exception e1) {
-                // Reflection fallback for stubborn thermal printer chips
+                byte[] bytesToPrint = Base64.decode(base64Data, Base64.DEFAULT);
+                BluetoothDevice device = adapter.getRemoteDevice(address.trim());
+
                 try {
-                    Method m = device.getClass().getMethod("createRfcommSocket", new Class[]{int.class});
-                    socket = (BluetoothSocket) m.invoke(device, 1);
+                    adapter.cancelDiscovery();
+                } catch (Exception ignored) {}
+
+                Exception lastErr = null;
+
+                // Strategy 1: Insecure RFCOMM SPP (Standard for ESC/POS battery thermal printers)
+                try {
+                    socket = device.createInsecureRfcommSocketToServiceRecord(SPP_UUID);
                     socket.connect();
-                } catch (Exception e2) {
-                    throw new Exception("Unable to connect to thermal printer at " + address + ": " + e1.getMessage());
+                } catch (Exception e1) {
+                    lastErr = e1;
+                    if (socket != null) {
+                        try { socket.close(); } catch (Exception ignored) {}
+                        socket = null;
+                    }
+                }
+
+                // Strategy 2: Secure RFCOMM SPP
+                if (socket == null || !socket.isConnected()) {
+                    try {
+                        socket = device.createRfcommSocketToServiceRecord(SPP_UUID);
+                        socket.connect();
+                    } catch (Exception e2) {
+                        lastErr = e2;
+                        if (socket != null) {
+                            try { socket.close(); } catch (Exception ignored) {}
+                            socket = null;
+                        }
+                    }
+                }
+
+                // Strategy 3: Reflection Insecure RFCOMM Channel 1 (For Chinese thermal printer chips)
+                if (socket == null || !socket.isConnected()) {
+                    try {
+                        Method m = device.getClass().getMethod("createInsecureRfcommSocket", int.class);
+                        socket = (BluetoothSocket) m.invoke(device, 1);
+                        if (socket != null) {
+                            socket.connect();
+                        }
+                    } catch (Exception e3) {
+                        lastErr = e3;
+                        if (socket != null) {
+                            try { socket.close(); } catch (Exception ignored) {}
+                            socket = null;
+                        }
+                    }
+                }
+
+                // Strategy 4: Reflection Secure RFCOMM Channel 1
+                if (socket == null || !socket.isConnected()) {
+                    try {
+                        Method m = device.getClass().getMethod("createRfcommSocket", int.class);
+                        socket = (BluetoothSocket) m.invoke(device, 1);
+                        if (socket != null) {
+                            socket.connect();
+                        }
+                    } catch (Exception e4) {
+                        lastErr = e4;
+                        if (socket != null) {
+                            try { socket.close(); } catch (Exception ignored) {}
+                            socket = null;
+                        }
+                    }
+                }
+
+                if (socket == null || !socket.isConnected()) {
+                    throw new Exception("Unable to connect to printer (" + address + "): " + (lastErr != null ? lastErr.getMessage() : "Connection refused or out of range"));
+                }
+
+                OutputStream os = socket.getOutputStream();
+                os.write(bytesToPrint);
+                os.flush();
+
+                // Wait 300ms for printer buffer
+                Thread.sleep(300);
+
+                socket.close();
+                socket = null;
+
+                JSObject ret = new JSObject();
+                ret.put("success", true);
+                ret.put("message", "Print job sent to " + address);
+                call.resolve(ret);
+            } catch (SecurityException se) {
+                call.reject("Bluetooth permission required: " + se.getMessage());
+            } catch (Exception e) {
+                call.reject("Thermal printer error: " + e.getMessage());
+            } finally {
+                if (socket != null) {
+                    try { socket.close(); } catch (Exception ignored) {}
                 }
             }
-
-            OutputStream os = socket.getOutputStream();
-            os.write(bytesToPrint);
-            os.flush();
-
-            // Wait a brief moment for printer buffer
-            Thread.sleep(150);
-
-            socket.close();
-            socket = null;
-
-            JSObject ret = new JSObject();
-            ret.put("success", true);
-            ret.put("message", "Print job sent to " + address);
-            call.resolve(ret);
-        } catch (SecurityException se) {
-            call.reject("Bluetooth permission required: " + se.getMessage());
-        } catch (Exception e) {
-            call.reject("Failed to print to thermal printer: " + e.getMessage());
-        } finally {
-            if (socket != null) {
-                try {
-                    socket.close();
-                } catch (Exception ignored) {}
-            }
-        }
+        }).start();
     }
 
     @PermissionCallback

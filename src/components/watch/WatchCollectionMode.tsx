@@ -20,7 +20,9 @@ import {
   ChevronRight,
   Split,
   MapPin,
-  Sparkles
+  Sparkles,
+  AlertTriangle,
+  ExternalLink
 } from 'lucide-react';
 import { Party, Transaction, Firm, BankAccount, BusinessProfile, PaymentMode, DenominationBreakdown } from '../../types';
 import { formatCurrency, formatDate } from '../../utils/formatters';
@@ -31,7 +33,7 @@ import {
   matchPartyToRoute, 
   DEFAULT_COLLECTION_ROUTES 
 } from '../../utils/routeManager';
-import { buildTransactionEscPos } from '../../utils/escpos';
+import { buildTransactionEscPos, buildTestSlipEscPos } from '../../utils/escpos';
 import { 
   NativeBluetoothPrinter, 
   isNativeAndroidApp, 
@@ -89,6 +91,10 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
 
   // Paired Bluetooth Printers
   const [pairedPrinters, setPairedPrinters] = useState<PairedDevice[]>([]);
+  const [isBluetoothEnabled, setIsBluetoothEnabled] = useState<boolean>(true);
+  const [isTestingPrinter, setIsTestingPrinter] = useState<boolean>(false);
+  const [isRefreshingPrinters, setIsRefreshingPrinters] = useState<boolean>(false);
+  const [printerStatusMsg, setPrinterStatusMsg] = useState<string | null>(null);
   const [selectedPrinterAddress, setSelectedPrinterAddress] = useState<string>(() => {
     return localStorage.getItem('vyapar_watch_default_printer_mac') || '';
   });
@@ -163,22 +169,91 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
     setTimeout(() => setToastMsg(null), 2500);
   };
 
-  // Load Bluetooth devices on mount
-  useEffect(() => {
-    if (isNativeAndroidApp()) {
-      NativeBluetoothPrinter.listPairedDevices()
-        .then((res) => {
-          if (res?.devices) {
-            setPairedPrinters(res.devices);
-            if (!selectedPrinterAddress && res.devices.length > 0) {
-              setSelectedPrinterAddress(res.devices[0].address);
-              localStorage.setItem('vyapar_watch_default_printer_mac', res.devices[0].address);
-            }
-          }
-        })
-        .catch(console.warn);
+  // Load Bluetooth devices
+  const fetchPairedPrinters = async (showFeedback = false) => {
+    if (!isNativeAndroidApp()) return;
+    setIsRefreshingPrinters(true);
+    setPrinterStatusMsg(null);
+    try {
+      const res = await NativeBluetoothPrinter.listPairedDevices();
+      if (res?.bluetoothEnabled === false) {
+        setIsBluetoothEnabled(false);
+        setPrinterStatusMsg(res.error || 'Bluetooth is turned off in Android settings.');
+        setPairedPrinters([]);
+        if (showFeedback) showToast('Turn ON Bluetooth on watch');
+        return;
+      }
+      setIsBluetoothEnabled(true);
+      if (res?.devices) {
+        setPairedPrinters(res.devices);
+        const savedMac = localStorage.getItem('vyapar_watch_default_printer_mac');
+        if (savedMac && res.devices.some((d) => d.address === savedMac)) {
+          setSelectedPrinterAddress(savedMac);
+        } else if (res.devices.length > 0) {
+          setSelectedPrinterAddress(res.devices[0].address);
+          localStorage.setItem('vyapar_watch_default_printer_mac', res.devices[0].address);
+        }
+        if (showFeedback) {
+          showToast(`Found ${res.devices.length} paired printer(s)`);
+        }
+      }
+    } catch (err: any) {
+      console.warn('Error fetching printers:', err);
+      setPrinterStatusMsg(err.message || 'Bluetooth query failed');
+      if (showFeedback) showToast(err.message || 'BT query failed');
+    } finally {
+      setIsRefreshingPrinters(false);
     }
+  };
+
+  useEffect(() => {
+    fetchPairedPrinters(false);
   }, []);
+
+  useEffect(() => {
+    if (isPrinterModalOpen) {
+      fetchPairedPrinters(false);
+    }
+  }, [isPrinterModalOpen]);
+
+  const handleOpenBtSettings = async () => {
+    try {
+      if (NativeBluetoothPrinter.openBluetoothSettings) {
+        await NativeBluetoothPrinter.openBluetoothSettings();
+      }
+    } catch (_) {
+      showToast('Open Settings > Bluetooth on watch');
+    }
+  };
+
+  const handleWatchTestPrint = async (targetAddress?: string) => {
+    const addressToUse = targetAddress || selectedPrinterAddress || pairedPrinters[0]?.address;
+    if (!addressToUse) {
+      showToast('No printer paired to test!');
+      return;
+    }
+    setIsTestingPrinter(true);
+    showToast('Sending test print...');
+    try {
+      const printerDev = pairedPrinters.find((p) => p.address === addressToUse);
+      const testBytes = buildTestSlipEscPos(printerDev?.name || 'Watch Thermal POS', '58mm', 'bluetooth');
+      const base64Data = uint8ArrayToBase64(testBytes);
+      const res = await NativeBluetoothPrinter.printRaw({
+        address: addressToUse,
+        data: base64Data,
+      });
+      if (res.success) {
+        showToast('✓ Test Slip Printed Successfully!');
+      } else {
+        showToast('Print failed: check printer');
+      }
+    } catch (err: any) {
+      console.error('Test print error:', err);
+      showToast(`Print error: ${err.message || 'Check printer'}`);
+    } finally {
+      setIsTestingPrinter(false);
+    }
+  };
 
   // Filter parties by firm and active collection route
   const currentRoute = useMemo(() => {
@@ -355,28 +430,45 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
       const saved = await onSaveTx(txPayload, false);
 
       // Execute Direct Bluetooth ESC/POS Print
-      if (shouldPrint && isNativeAndroidApp()) {
-        try {
-          const printerAddress = selectedPrinterAddress || (pairedPrinters[0]?.address);
-          if (printerAddress) {
-            const slipBytes = buildTransactionEscPos(
-              saved || (txPayload as Transaction),
-              activeParty,
-              profile,
-              '58mm'
-            );
-            const base64Data = uint8ArrayToBase64(slipBytes);
-            await NativeBluetoothPrinter.printRaw({
-              address: printerAddress,
-              data: base64Data,
-            });
-            showToast(`✓ Slip #${voucherNum} Printed!`);
-          } else {
-            showToast('✓ Saved! (No Bluetooth Printer Paired)');
+      if (shouldPrint) {
+        if (!isNativeAndroidApp()) {
+          showToast('Direct print requires Android Watch APK');
+        } else {
+          let printerAddress = selectedPrinterAddress || (pairedPrinters[0]?.address);
+          if (!printerAddress) {
+            try {
+              const res = await NativeBluetoothPrinter.listPairedDevices();
+              if (res?.devices && res.devices.length > 0) {
+                printerAddress = res.devices[0].address;
+                setSelectedPrinterAddress(printerAddress);
+                localStorage.setItem('vyapar_watch_default_printer_mac', printerAddress);
+              }
+            } catch (_) {}
           }
-        } catch (printErr: any) {
-          console.warn('Watch print error:', printErr);
-          showToast(`✓ Saved! (Print: ${printErr.message || 'Check BT'})`);
+
+          if (printerAddress) {
+            showToast('🖨️ Printing slip...');
+            try {
+              const slipBytes = buildTransactionEscPos(
+                saved || (txPayload as Transaction),
+                activeParty,
+                profile,
+                '58mm'
+              );
+              const base64Data = uint8ArrayToBase64(slipBytes);
+              await NativeBluetoothPrinter.printRaw({
+                address: printerAddress,
+                data: base64Data,
+              });
+              showToast(`✓ Slip #${voucherNum} Printed!`);
+            } catch (printErr: any) {
+              console.warn('Watch print error:', printErr);
+              showToast(`Saved! (Print: ${printErr.message || 'Check BT'})`);
+            }
+          } else {
+            showToast('Saved! (No Bluetooth Printer Paired)');
+            setTimeout(() => setIsPrinterModalOpen(true), 1200);
+          }
         }
       } else {
         showToast(`✓ Saved: ₹${amt} from ${activeParty.name}`);
@@ -449,8 +541,12 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
           {/* Bluetooth Thermal Printer Button */}
           <button
             onClick={() => setIsPrinterModalOpen(true)}
-            className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-blue-400 border border-slate-700"
-            title="Bluetooth Printer"
+            className={`p-1.5 rounded-lg border ${
+              selectedPrinterAddress 
+                ? 'bg-blue-950/80 border-blue-500/60 text-blue-400' 
+                : 'bg-slate-800 border-slate-700 text-slate-400'
+            }`}
+            title="Bluetooth Printer Settings"
           >
             <Bluetooth className="w-4 h-4" />
           </button>
@@ -1196,66 +1292,141 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
 
       {/* BLUETOOTH PRINTER CONFIG MODAL */}
       {isPrinterModalOpen && (
-        <div className="fixed inset-0 z-50 bg-slate-950/95 flex flex-col justify-between p-3 animate-in fade-in duration-150">
+        <div className="fixed inset-0 z-50 bg-slate-950/95 flex flex-col justify-between p-2.5 sm:p-3 animate-in fade-in duration-150 overflow-y-auto">
           <div>
             <div className="flex items-center justify-between border-b border-slate-800 pb-2 mb-2">
               <h3 className="font-bold text-sm text-white flex items-center gap-1.5">
                 <Bluetooth className="w-4 h-4 text-blue-400" /> Bluetooth Printer
               </h3>
-              <button
-                onClick={() => setIsPrinterModalOpen(false)}
-                className="p-1 rounded-lg text-slate-400 hover:text-white"
-              >
-                <X className="w-4 h-4" />
-              </button>
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => fetchPairedPrinters(true)}
+                  disabled={isRefreshingPrinters}
+                  className={`p-1.5 rounded-lg bg-slate-800 text-blue-400 hover:text-white border border-slate-700 ${isRefreshingPrinters ? 'animate-spin' : ''}`}
+                  title="Refresh Paired Printers"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setIsPrinterModalOpen(false)}
+                  className="p-1 rounded-lg text-slate-400 hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
+            {/* Bluetooth State Banner */}
+            {!isBluetoothEnabled && (
+              <div className="mb-2 p-2 bg-amber-500/10 border border-amber-500/30 rounded-xl text-amber-300 text-[11px] flex items-center justify-between gap-1.5">
+                <div className="flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0 text-amber-400" />
+                  <span>Bluetooth is OFF on watch</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleOpenBtSettings}
+                  className="px-2 py-1 bg-amber-500 text-slate-950 font-bold rounded-lg text-[10px] shrink-0 active:scale-95"
+                >
+                  Turn ON
+                </button>
+              </div>
+            )}
+
+            {printerStatusMsg && isBluetoothEnabled && (
+              <div className="mb-2 p-2 bg-blue-500/10 border border-blue-500/30 rounded-xl text-blue-300 text-[10px]">
+                {printerStatusMsg}
+              </div>
+            )}
+
             <p className="text-[11px] text-slate-400 mb-2">
-              Select your paired thermal printer from Android Settings:
+              Select your 58mm thermal printer paired in watch Android Settings:
             </p>
 
-            <div className="space-y-1.5 max-h-[200px] overflow-y-auto">
+            <div className="space-y-1.5 max-h-[180px] overflow-y-auto pr-0.5">
               {pairedPrinters.length === 0 ? (
-                <div className="p-3 bg-slate-900 rounded-lg text-xs text-slate-400 text-center">
-                  No paired Bluetooth devices found. Pair your 58mm printer in watch Android Settings first (PIN 0000 or 1234).
+                <div className="p-3 bg-slate-900 border border-slate-800 rounded-xl text-xs text-slate-400 text-center space-y-2">
+                  <div>No paired Bluetooth printers found.</div>
+                  <button
+                    type="button"
+                    onClick={handleOpenBtSettings}
+                    className="w-full py-1.5 bg-blue-600/30 hover:bg-blue-600/50 border border-blue-500/40 text-blue-300 font-bold text-[11px] rounded-lg flex items-center justify-center gap-1.5 active:scale-95"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Pair in Watch Settings</span>
+                  </button>
+                  <div className="text-[10px] text-slate-500">Pair PIN is usually 0000 or 1234</div>
                 </div>
               ) : (
                 pairedPrinters.map((dev) => {
                   const isSelected = selectedPrinterAddress === dev.address;
                   return (
-                    <button
+                    <div
                       key={dev.address}
                       onClick={() => {
                         setSelectedPrinterAddress(dev.address);
                         localStorage.setItem('vyapar_watch_default_printer_mac', dev.address);
-                        showToast(`✓ Selected ${dev.name}`);
+                        showToast(`Selected ${dev.name}`);
                       }}
-                      className={`w-full p-2 rounded-lg border text-left flex items-center justify-between ${
+                      className={`w-full p-2 rounded-xl border text-left flex items-center justify-between cursor-pointer transition-all ${
                         isSelected
-                          ? 'bg-blue-950/80 border-blue-500 text-white'
+                          ? 'bg-blue-950/80 border-blue-500 text-white shadow-md'
                           : 'bg-slate-900 border-slate-800 text-slate-300'
                       }`}
                     >
-                      <div>
-                        <div className="font-bold text-xs">{dev.name || 'Bluetooth Printer'}</div>
-                        <div className="text-[10px] text-slate-400 font-mono">{dev.address}</div>
+                      <div className="min-w-0 pr-1">
+                        <div className="font-bold text-xs truncate">{dev.name || 'Bluetooth Printer'}</div>
+                        <div className="text-[10px] text-slate-400 font-mono truncate">{dev.address}</div>
                       </div>
-                      {isSelected && <Check className="w-4 h-4 text-blue-400" />}
-                    </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isSelected && <Check className="w-4 h-4 text-blue-400" />}
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedPrinterAddress(dev.address);
+                            localStorage.setItem('vyapar_watch_default_printer_mac', dev.address);
+                            handleWatchTestPrint(dev.address);
+                          }}
+                          disabled={isTestingPrinter}
+                          className="px-2 py-1 bg-slate-800 hover:bg-slate-700 active:scale-95 text-blue-300 text-[10px] font-bold rounded-lg border border-slate-700 flex items-center gap-1"
+                          title="Send test receipt"
+                        >
+                          <Printer className="w-3 h-3" />
+                          <span>Test</span>
+                        </button>
+                      </div>
+                    </div>
                   );
                 })
               )}
             </div>
           </div>
 
-          <button
-            onClick={() => setIsPrinterModalOpen(false)}
-            className="w-full py-2 bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs rounded-xl"
-          >
-            Done
-          </button>
+          <div className="space-y-1.5 pt-2 border-t border-slate-800 mt-2">
+            {pairedPrinters.length > 0 && (
+              <button
+                type="button"
+                onClick={() => handleWatchTestPrint()}
+                disabled={isTestingPrinter}
+                className="w-full py-2 bg-emerald-600 hover:bg-emerald-500 active:scale-95 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 shadow-md"
+              >
+                <Printer className="w-3.5 h-3.5" />
+                <span>{isTestingPrinter ? 'Printing Test Slip...' : 'Print Test Slip'}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setIsPrinterModalOpen(false)}
+              className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-white font-bold text-xs rounded-xl active:scale-95"
+            >
+              Done
+            </button>
+          </div>
         </div>
-      )}
-    </div>
+      )}</div>
   );
 };
