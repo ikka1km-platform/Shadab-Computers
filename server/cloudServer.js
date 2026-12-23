@@ -604,19 +604,29 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
       party.currentBalance = balance;
     };
 
+    const normalizePartyName = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
     // 1a. Absorb full local transactions if sent by client to prevent data loss across devices
     if (Array.isArray(localTransactions) && localTransactions.length > 0) {
       const existingTxnKeys = new Set(vault.transactions.map(t => String(t.voucherNumber || t.id || t.invoiceNo)));
+      const existingExactTxnKeys = new Set(
+        vault.transactions.map(t => `${t.id}|${normalizePartyName(t.partyName)}|${t.date}|${Number(t.amount || 0)}|${t.type}`)
+      );
       for (const tx of localTransactions) {
         if (!tx) continue;
         const key = String(tx.voucherNumber || tx.id || tx.invoiceNo);
+        const exactKey = `${tx.id}|${normalizePartyName(tx.partyName)}|${tx.date}|${Number(tx.amount || 0)}|${tx.type}`;
         // CRITICAL: NEVER resurrect a deleted transaction!
         if (vault.deletedTxnKeys.includes(key)) {
+          continue;
+        }
+        if (existingExactTxnKeys.has(exactKey)) {
           continue;
         }
         if (!existingTxnKeys.has(key)) {
           vault.transactions.push(tx);
           existingTxnKeys.add(key);
+          existingExactTxnKeys.add(exactKey);
           hasMutations = true;
           syncRecalculateParty(tx.partyName);
         }
@@ -624,7 +634,6 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
     }
 
     // 1b. Absorb local parties if sent by client (normalized whitespace + accountCode + unique ID guard)
-    const normalizePartyName = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
     let maxPartyId = vault.parties.reduce((m, p) => (typeof p?.id === 'number' && Number.isFinite(p.id) && p.id > m ? p.id : m), 0);
     if (Array.isArray(localParties) && localParties.length > 0) {
       const existingPartyNames = new Set(vault.parties.map(p => normalizePartyName(p.name)).filter(Boolean));
@@ -728,7 +737,22 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
         if (entityType === 'transaction') {
           // Rule: Financial transactions are append-only accounting records. Never overwrite with last-write-wins.
           const txnId = String(payload.voucherNumber || payload.id || payload.invoiceNo);
-          const existingIdx = vault.transactions.findIndex(t => String(t.voucherNumber || t.id || t.invoiceNo) === txnId);
+          const payloadPartyNorm = normalizePartyName(payload.partyName);
+          let existingIdx = vault.transactions.findIndex(t =>
+            String(t.voucherNumber || t.id || t.invoiceNo) === txnId &&
+            (!payloadPartyNorm || !t.partyName || normalizePartyName(t.partyName) === payloadPartyNorm)
+          );
+          if (existingIdx === -1 && payload.id !== undefined && payload.id !== null) {
+            existingIdx = vault.transactions.findIndex(t =>
+              t.id === payload.id &&
+              normalizePartyName(t.partyName) === payloadPartyNorm &&
+              Number(t.amount || 0) === Number(payload.amount || 0) &&
+              t.date === payload.date
+            );
+          }
+          if (existingIdx === -1) {
+            existingIdx = vault.transactions.findIndex(t => String(t.voucherNumber || t.id || t.invoiceNo) === txnId);
+          }
 
           if (action === 'DELETE') {
             if (!vault.deletedTxnKeys.includes(txnId)) {
@@ -749,22 +773,36 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
             }
           } else {
             const existingTx = vault.transactions[existingIdx];
-            const existingP = (existingTx.partyName || '').toLowerCase().trim();
-            const payloadP = (payload.partyName || '').toLowerCase().trim();
+            const existingP = normalizePartyName(existingTx.partyName);
+            const payloadP = payloadPartyNorm;
             const isDifferentPartyCollision = action === 'CREATE' && existingP && payloadP && existingP !== payloadP;
 
             if (isDifferentPartyCollision) {
-              // Avoid overwriting a completely different customer's voucher on collision
-              const uniquePayload = {
-                ...payload,
-                voucherNumber: `${payload.voucherNumber}-${String(deviceId || 'DEV').slice(-4)}`,
-              };
-              vault.transactions.push(uniquePayload);
-              hasMutations = true;
-              syncRecalculateParty(uniquePayload.partyName);
+              // Avoid creating duplicate suffixed copies if this exact transaction already exists
+              const exactAlreadyExists = vault.transactions.some(t =>
+                normalizePartyName(t.partyName) === payloadP &&
+                t.date === payload.date &&
+                Number(t.amount || 0) === Number(payload.amount || 0) &&
+                t.type === payload.type &&
+                (t.id === payload.id || String(t.voucherNumber || '').startsWith(`${payload.voucherNumber}-`))
+              );
+              if (!exactAlreadyExists) {
+                const maxTxId = vault.transactions.reduce(
+                  (m, t) => (typeof t?.id === 'number' && Number.isFinite(t.id) && t.id > m ? t.id : m),
+                  0
+                );
+                const uniquePayload = {
+                  ...payload,
+                  id: maxTxId + 1,
+                  voucherNumber: `${payload.voucherNumber}-${String(deviceId || 'DEV').slice(-4)}`,
+                };
+                vault.transactions.push(uniquePayload);
+                hasMutations = true;
+                syncRecalculateParty(uniquePayload.partyName);
+              }
             } else {
               // Same voucher update (e.g. status changed from pending to paid)
-              vault.transactions[existingIdx] = { ...existingTx, ...payload };
+              vault.transactions[existingIdx] = { ...existingTx, ...payload, id: existingTx.id };
               hasMutations = true;
               syncRecalculateParty(payload.partyName);
             }
