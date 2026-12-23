@@ -48,8 +48,25 @@ export function setServerPublicUrl(url) {
 // -------------------------------------------------------------
 // Helper Utilities for Firm Isolation and Storage
 // -------------------------------------------------------------
+function resolveFirmIdCaseInsensitive(firmId) {
+  const cleanId = String(firmId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+  if (fs.existsSync(path.join(FIRMS_DIR, cleanId))) return cleanId;
+  try {
+    const dirs = fs.readdirSync(FIRMS_DIR);
+    const match = dirs.find((d) => d.toLowerCase() === cleanId.toLowerCase());
+    if (match) return match;
+  } catch (_) {}
+  return cleanId;
+}
+
+function writeJsonAtomic(filePath, data) {
+  const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2), 'utf-8');
+  fs.renameSync(tmpPath, filePath);
+}
+
 function getFirmDir(firmId) {
-  const cleanId = String(firmId).replace(/[^a-zA-Z0-9_-]/g, '_');
+  const cleanId = resolveFirmIdCaseInsensitive(firmId);
   const dir = path.join(FIRMS_DIR, cleanId);
   if (!fs.existsSync(dir)) {
     fs.mkdirSync(dir, { recursive: true });
@@ -73,37 +90,37 @@ function getFirmAuth(firmId) {
 
 function saveFirmAuth(firmId, authData) {
   const file = path.join(getFirmDir(firmId), 'auth.json');
-  fs.writeFileSync(file, JSON.stringify(authData, null, 2), 'utf-8');
+  writeJsonAtomic(file, authData);
 }
 
 function cleanDemoArtifactsFromVault(vaultData) {
   if (!vaultData) return vaultData;
-  // 1. Purge demo coworkers (Sunil Verma, Rahul Sharma, Pooja Mehra, apextraders)
+  // 1. Purge exact demo coworkers only (never delete real staff whose names contain substrings)
   if (Array.isArray(vaultData.coWorkers)) {
     vaultData.coWorkers = vaultData.coWorkers.filter(w => {
       if (!w) return false;
-      const n = (w.name || '').toLowerCase();
-      const e = (w.email || '').toLowerCase();
-      if (n.includes('sunil verma') || n.includes('rahul sharma') || n.includes('pooja mehra')) return false;
-      if (e.includes('apextraders') || e.includes('sunil.verma')) return false;
+      const n = (w.name || '').toLowerCase().trim();
+      const e = (w.email || '').toLowerCase().trim();
+      if (['sunil verma (owner)', 'sunil verma', 'rahul sharma', 'pooja mehra'].includes(n)) return false;
+      if (['sunil.verma@apextraders.in', 'rahul.sales@apextraders.in', 'pooja.billing@apextraders.in'].includes(e)) return false;
       return true;
     });
   }
-  // 2. Purge demo firms
+  // 2. Purge exact demo firms only
   if (Array.isArray(vaultData.firms) && vaultData.firms.length > 1) {
     vaultData.firms = vaultData.firms.filter(f => {
       if (!f) return false;
-      const n = (f.name || '').toLowerCase();
-      if (n.includes('apex traders') || n.includes('apex enterprises')) return false;
+      const n = (f.name || '').toLowerCase().trim();
+      if (['apex traders (firm a)', 'apex enterprises (firm b)'].includes(n)) return false;
       return true;
     });
   }
-  // 3. Purge demo parties
+  // 3. Purge exact demo parties only
   if (Array.isArray(vaultData.parties) && vaultData.parties.length > 1) {
     vaultData.parties = vaultData.parties.filter(p => {
       if (!p) return false;
-      const n = (p.name || '').toLowerCase();
-      if (n.includes('sharma general store') || n.includes('royal supermart') || n.includes('gupta wholesale')) return false;
+      const n = (p.name || '').toLowerCase().trim();
+      if (['sharma general store', 'royal supermart', 'gupta wholesale suppliers'].includes(n)) return false;
       return true;
     });
   }
@@ -134,7 +151,7 @@ function saveFirmVault(firmId, vaultData) {
     cleaned.firmId = firmId;
   }
   const file = path.join(getFirmDir(firmId), 'vault.json');
-  fs.writeFileSync(file, JSON.stringify(cleaned, null, 2), 'utf-8');
+  writeJsonAtomic(file, cleaned);
 }
 
 function getFirmInvites(firmId) {
@@ -279,10 +296,10 @@ app.post('/api/firm/init', (req, res) => {
         coWorkers: vaultData?.coWorkers || []
       };
     } else if (vaultData) {
-      // Safe merge of initial records if server already had a vault
-      const existingTxnIds = new Set(mergedVault.transactions.map(t => String(t.id || t.voucherNumber || t.invoiceNo)));
+      // Safe merge of initial records if server already had a vault (key by voucherNumber first, matching /api/firm/sync)
+      const existingTxnIds = new Set(mergedVault.transactions.map(t => String(t.voucherNumber || t.id || t.invoiceNo)));
       for (const txn of (vaultData.transactions || [])) {
-        const tKey = String(txn.id || txn.voucherNumber || txn.invoiceNo);
+        const tKey = String(txn.voucherNumber || txn.id || txn.invoiceNo);
         if (!existingTxnIds.has(tKey)) {
           mergedVault.transactions.push(txn);
           existingTxnIds.add(tKey);
@@ -378,7 +395,7 @@ app.post('/api/firm/auth', (req, res) => {
       return res.status(400).json({ error: 'firmId and pin are required' });
     }
 
-    const cleanFirmId = firmId.trim();
+    const cleanFirmId = resolveFirmIdCaseInsensitive(firmId);
     const authData = getFirmAuth(cleanFirmId);
     const vault = getFirmVault(cleanFirmId);
 
@@ -487,6 +504,47 @@ app.post('/api/firm/auth', (req, res) => {
   }
 });
 
+// UPDATE OWNER PIN ON CLOUD (Prevents 401 login failures on other devices after PIN change)
+app.post('/api/firm/update-pin', (req, res) => {
+  try {
+    const firmId = req.headers['x-firm-id'] || req.body?.firmId;
+    const { newPin, currentPin } = req.body || {};
+    if (!firmId || !newPin || !/^\d{4}$/.test(String(newPin).trim())) {
+      return res.status(400).json({ error: 'Valid firmId and 4-digit newPin are required' });
+    }
+    const cleanFirmId = resolveFirmIdCaseInsensitive(firmId);
+    const authData = getFirmAuth(cleanFirmId);
+    if (!authData) {
+      return res.status(404).json({ error: `Firm ${cleanFirmId} is not initialized in cloud` });
+    }
+
+    const authHeader = req.headers['authorization'];
+    const token = authHeader?.startsWith('Bearer ') ? authHeader.substring(7).trim() : null;
+    const tokenUser = token && authData.tokens ? authData.tokens[token] : null;
+    const isOwnerToken = tokenUser && tokenUser.role === 'Owner';
+    const currentHash = currentPin ? hashPin(currentPin, authData.salt) : null;
+    const isValidCurrentPin = currentHash && authData.ownerPinHash === currentHash;
+
+    if (!isOwnerToken && !isValidCurrentPin) {
+      return res.status(401).json({ error: 'Owner authentication required to update cloud PIN' });
+    }
+
+    authData.ownerPinHash = hashPin(String(newPin).trim(), authData.salt);
+    saveFirmAuth(cleanFirmId, authData);
+
+    const vault = getFirmVault(cleanFirmId);
+    if (vault) {
+      vault.securityPin = String(newPin).trim();
+      saveFirmVault(cleanFirmId, vault);
+    }
+
+    return res.json({ success: true, firmId: cleanFirmId });
+  } catch (err) {
+    console.error('[Cloud Server] /api/firm/update-pin error:', err);
+    return res.status(500).json({ error: err.message || 'Failed updating cloud PIN' });
+  }
+});
+
 // GET COMPLETE FIRM VAULT (For initial download and deep sync)
 app.get('/api/firm/vault', requireFirmAuth, (req, res) => {
   try {
@@ -508,7 +566,7 @@ app.get('/api/firm/vault', requireFirmAuth, (req, res) => {
 app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
   try {
     const firmId = req.firmId;
-    const { clientSyncVersion = 0, deviceId, pendingQueue = [], localTransactions = [], localParties = [], localCoWorkers = [] } = req.body;
+    const { clientSyncVersion = 0, deviceId, pendingQueue = [], localTransactions = [], localParties = [], localCoWorkers = [], localItems = [], localBankAccounts = [], localFirms = [] } = req.body;
 
     const vault = getFirmVault(firmId);
     if (!vault) {
@@ -565,21 +623,37 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
       }
     }
 
-    // 1b. Absorb local parties if sent by client
+    // 1b. Absorb local parties if sent by client (normalized whitespace + accountCode + unique ID guard)
+    const normalizePartyName = (v) => String(v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    let maxPartyId = vault.parties.reduce((m, p) => (typeof p?.id === 'number' && Number.isFinite(p.id) && p.id > m ? p.id : m), 0);
     if (Array.isArray(localParties) && localParties.length > 0) {
-      const existingPartyMap = new Map(vault.parties.map(p => [p.name?.toLowerCase().trim(), p]));
+      const existingPartyNames = new Set(vault.parties.map(p => normalizePartyName(p.name)).filter(Boolean));
+      const existingPartyCodes = new Set(vault.parties.map(p => String(p.accountCode || '').trim().toLowerCase()).filter(Boolean));
+      const existingPartyIds = new Set(vault.parties.map(p => p.id).filter(id => id !== undefined && id !== null));
       for (const p of localParties) {
         if (!p || !p.name) continue;
-        const pKey = p.name.toLowerCase().trim();
+        const rawKey = p.name.toLowerCase().trim();
+        const normKey = normalizePartyName(p.name);
+        const codeLower = String(p.accountCode || '').trim().toLowerCase();
         const pCodeKey = String(p.accountCode || p.id || '');
-        if (vault.deletedPartyKeys.includes(pKey) || (pCodeKey && vault.deletedPartyKeys.includes(pCodeKey))) {
+        if (vault.deletedPartyKeys.includes(rawKey) || vault.deletedPartyKeys.includes(normKey) || (pCodeKey && vault.deletedPartyKeys.includes(pCodeKey))) {
           continue;
         }
-        if (!existingPartyMap.has(pKey)) {
-          vault.parties.push(p);
-          existingPartyMap.set(pKey, p);
-          hasMutations = true;
+        if (existingPartyNames.has(normKey) || (codeLower && existingPartyCodes.has(codeLower))) {
+          continue;
         }
+        let partyToAdd = p;
+        if (p.id !== undefined && p.id !== null && existingPartyIds.has(p.id)) {
+          maxPartyId += 1;
+          partyToAdd = { ...p, id: maxPartyId };
+        } else if (typeof p.id === 'number' && p.id > maxPartyId) {
+          maxPartyId = p.id;
+        }
+        vault.parties.push(partyToAdd);
+        existingPartyNames.add(normKey);
+        if (codeLower) existingPartyCodes.add(codeLower);
+        if (partyToAdd.id !== undefined && partyToAdd.id !== null) existingPartyIds.add(partyToAdd.id);
+        hasMutations = true;
       }
     }
 
@@ -599,6 +673,47 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
           hasMutations = true;
         } else {
           vault.coWorkers[existingIdx] = { ...vault.coWorkers[existingIdx], ...w };
+          hasMutations = true;
+        }
+      }
+    }
+
+    // 1c-2. Absorb missing localItems, localBankAccounts, localFirms safely
+    if (Array.isArray(localItems) && localItems.length > 0) {
+      vault.items = vault.items || [];
+      const existingItemNames = new Set(vault.items.map(i => (i.name || '').toLowerCase().trim()));
+      for (const it of localItems) {
+        if (!it || !it.name) continue;
+        const k = it.name.toLowerCase().trim();
+        if (!existingItemNames.has(k)) {
+          vault.items.push(it);
+          existingItemNames.add(k);
+          hasMutations = true;
+        }
+      }
+    }
+    if (Array.isArray(localBankAccounts) && localBankAccounts.length > 0) {
+      vault.bankAccounts = vault.bankAccounts || [];
+      const existingBankKeys = new Set(vault.bankAccounts.map(b => (b.accountName || '').toLowerCase().trim()));
+      for (const b of localBankAccounts) {
+        if (!b || !b.accountName) continue;
+        const k = b.accountName.toLowerCase().trim();
+        if (!existingBankKeys.has(k)) {
+          vault.bankAccounts.push(b);
+          existingBankKeys.add(k);
+          hasMutations = true;
+        }
+      }
+    }
+    if (Array.isArray(localFirms) && localFirms.length > 0) {
+      vault.firms = vault.firms || [];
+      const existingFirmKeys = new Set(vault.firms.map(f => (f.name || '').toLowerCase().trim()));
+      for (const f of localFirms) {
+        if (!f || !f.name) continue;
+        const k = f.name.toLowerCase().trim();
+        if (!existingFirmKeys.has(k)) {
+          vault.firms.push(f);
+          existingFirmKeys.add(k);
           hasMutations = true;
         }
       }
@@ -633,16 +748,37 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
               syncRecalculateParty(payload.partyName);
             }
           } else {
-            // Transaction update (e.g. status changed from pending to paid)
-            vault.transactions[existingIdx] = { ...vault.transactions[existingIdx], ...payload };
-            hasMutations = true;
-            syncRecalculateParty(payload.partyName);
+            const existingTx = vault.transactions[existingIdx];
+            const existingP = (existingTx.partyName || '').toLowerCase().trim();
+            const payloadP = (payload.partyName || '').toLowerCase().trim();
+            const isDifferentPartyCollision = action === 'CREATE' && existingP && payloadP && existingP !== payloadP;
+
+            if (isDifferentPartyCollision) {
+              // Avoid overwriting a completely different customer's voucher on collision
+              const uniquePayload = {
+                ...payload,
+                voucherNumber: `${payload.voucherNumber}-${String(deviceId || 'DEV').slice(-4)}`,
+              };
+              vault.transactions.push(uniquePayload);
+              hasMutations = true;
+              syncRecalculateParty(uniquePayload.partyName);
+            } else {
+              // Same voucher update (e.g. status changed from pending to paid)
+              vault.transactions[existingIdx] = { ...existingTx, ...payload };
+              hasMutations = true;
+              syncRecalculateParty(payload.partyName);
+            }
           }
         } else if (entityType === 'party') {
           const partyId = payload.id;
-          const pNameKey = payload.name?.toLowerCase().trim();
+          const pNameKey = normalizePartyName(payload.name);
+          const pCodeLower = String(payload.accountCode || '').trim().toLowerCase();
           const pKey = String(payload.accountCode || payload.id || payload.name);
-          const existingIdx = vault.parties.findIndex(p => p.id === partyId || p.name?.toLowerCase().trim() === pNameKey);
+          const existingIdx = vault.parties.findIndex(p =>
+            (partyId !== undefined && partyId !== null && p.id === partyId) ||
+            (pNameKey && normalizePartyName(p.name) === pNameKey) ||
+            (pCodeLower && String(p.accountCode || '').trim().toLowerCase() === pCodeLower)
+          );
 
           if (action === 'DELETE') {
             if (!vault.deletedPartyKeys.includes(pKey)) {
@@ -654,7 +790,11 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
             }
           } else if (existingIdx === -1) {
             if (!vault.deletedPartyKeys.includes(pKey)) {
-              vault.parties.push(payload);
+              let partyToAdd = payload;
+              if (typeof partyToAdd.id === 'number' && partyToAdd.id > maxPartyId) {
+                maxPartyId = partyToAdd.id;
+              }
+              vault.parties.push(partyToAdd);
               hasMutations = true;
             }
           } else {
@@ -663,6 +803,7 @@ app.post('/api/firm/sync', requireFirmAuth, (req, res) => {
             vault.parties[existingIdx] = {
               ...existing,
               ...payload,
+              id: existing.id,
               currentBalance: payload.currentBalance !== undefined ? payload.currentBalance : existing.currentBalance
             };
             hasMutations = true;

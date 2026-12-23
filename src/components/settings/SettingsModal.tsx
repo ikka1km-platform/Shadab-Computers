@@ -64,7 +64,8 @@ import {
   populateDexieWithRemoteVault, 
   hydrateDexieWithCloudVault,
   downloadCloudVault,
-  checkCloudHealth 
+  checkCloudHealth,
+  updateFirmPinOnCloud
 } from '../../utils/cloudSync';
 
 interface SettingsModalProps {
@@ -437,10 +438,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       });
 
       if (profile) {
-        await syncFirmCloudVault({ ...profile, firmId, firmCloudAccount: updatedAccount }, onSaveProfile);
+        const syncRes = await syncFirmCloudVault({ ...profile, businessName: businessName || profile.businessName, firmId, firmCloudAccount: updatedAccount }, onSaveProfile);
+        if (syncRes.status === 'CONNECTED') {
+          setCloudStatusMsg('✓ Firm Cloud Sync is live! Accessible from iPhone and any web browser.');
+        } else {
+          setCloudStatusMsg(`⚠ Cloud initialized, but initial upload reported: ${syncRes.errorMessage || syncRes.status}`);
+        }
+      } else {
+        setCloudStatusMsg('✓ Firm Cloud Sync is live! Accessible from iPhone and any web browser.');
       }
-      setCloudStatusMsg('✓ Firm Cloud Sync is live! Accessible from iPhone and any web browser.');
-      setTimeout(() => setCloudStatusMsg(null), 4500);
+      setTimeout(() => setCloudStatusMsg(null), 5000);
     } catch (err: any) {
       console.error('Enable cloud error:', err);
       alert(`Cloud activation error: ${err.message || err}`);
@@ -558,9 +565,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       } else if (res.status === 'OFFLINE') {
         setCloudStatusMsg('Device is currently offline. Changes are saved and queued for sync.');
       } else {
-        setCloudStatusMsg(res.errorMessage || 'Sync completed with warnings.');
+        setCloudStatusMsg(`⚠ Sync failed: ${res.errorMessage || 'Check internet / server status.'}`);
       }
-      setTimeout(() => setCloudStatusMsg(null), 4000);
+      setTimeout(() => setCloudStatusMsg(null), 6000);
     } catch (err: any) {
       alert(`Sync error: ${err.message}`);
     } finally {
@@ -584,12 +591,22 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
     setIsSavingPin(true);
     try {
+      const oldPin = profile?.securityPin || '1234';
       await onSaveProfile({
         securityPin: cleanPin,
         isPinLockEnabled,
       });
-      setPinSuccessMsg(`✓ Master PIN updated to "${cleanPin}"! Saved successfully.`);
-      setTimeout(() => setPinSuccessMsg(null), 4000);
+      if (profile?.firmId) {
+        const cloudPinRes = await updateFirmPinOnCloud(profile.firmId, cleanPin, oldPin);
+        if (cloudPinRes.success) {
+          setPinSuccessMsg(`✓ Master PIN updated to "${cleanPin}" on this device and Cloud!`);
+        } else {
+          setPinSuccessMsg(`✓ Saved locally to "${cleanPin}". (Cloud PIN update: ${cloudPinRes.error || 'retry when online'})`);
+        }
+      } else {
+        setPinSuccessMsg(`✓ Master PIN updated to "${cleanPin}"! Saved successfully.`);
+      }
+      setTimeout(() => setPinSuccessMsg(null), 5000);
     } catch (err: any) {
       setPinError(`Failed to save PIN: ${err?.message || err}`);
     } finally {
@@ -1582,6 +1599,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
                             : profile?.firmCloudAccount?.cloudConnectionStatus === 'SYNCING'
                             ? 'bg-blue-100 text-blue-800 border border-blue-200 animate-pulse'
+                            : profile?.firmCloudAccount?.cloudConnectionStatus === 'ERROR'
+                            ? 'bg-rose-100 text-rose-800 border border-rose-200'
                             : profile?.firmCloudAccount?.cloudConnectionStatus === 'PENDING'
                             ? 'bg-amber-100 text-amber-800 border border-amber-200'
                             : profile?.firmCloudAccount?.cloudConnectionStatus === 'OFFLINE'
@@ -1593,6 +1612,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               ? 'bg-emerald-500'
                               : profile?.firmCloudAccount?.cloudConnectionStatus === 'SYNCING'
                               ? 'bg-blue-500'
+                              : profile?.firmCloudAccount?.cloudConnectionStatus === 'ERROR'
+                              ? 'bg-rose-500'
                               : profile?.firmCloudAccount?.cloudConnectionStatus === 'PENDING'
                               ? 'bg-amber-500'
                               : 'bg-slate-400'
@@ -1602,6 +1623,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                               ? '● Connected'
                               : profile?.firmCloudAccount?.cloudConnectionStatus === 'SYNCING'
                               ? '◐ Syncing'
+                              : profile?.firmCloudAccount?.cloudConnectionStatus === 'ERROR'
+                              ? '✕ Sync Error'
                               : profile?.firmCloudAccount?.cloudConnectionStatus === 'PENDING'
                               ? '⚠ Pending Sync'
                               : profile?.firmCloudAccount?.cloudConnectionStatus === 'OFFLINE'
@@ -1611,11 +1634,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         </span>
                       </div>
                       <p className="text-xs text-slate-500">Google-authorized secure firm vault with multi-device live sync</p>
+                      {profile?.firmCloudAccount?.cloudConnectionStatus === 'ERROR' && profile?.firmCloudAccount?.errorMessage && (
+                        <p className="text-[11px] font-bold text-rose-600 mt-0.5 break-words">
+                          Last upload error: {profile.firmCloudAccount.errorMessage}
+                        </p>
+                      )}
                     </div>
                   </div>
 
-                  {/* Sync Now button */}
-                  {profile?.firmCloudAccount?.cloudConnectionStatus === 'CONNECTED' && (
+                  {/* Sync Now button (visible when CONNECTED, ERROR, or PENDING so user can always retry) */}
+                  {(profile?.firmCloudAccount?.cloudConnectionStatus === 'CONNECTED' ||
+                    profile?.firmCloudAccount?.cloudConnectionStatus === 'ERROR' ||
+                    profile?.firmCloudAccount?.cloudConnectionStatus === 'PENDING') && (
                     <div className="flex items-center gap-2">
                       <button
                         type="button"

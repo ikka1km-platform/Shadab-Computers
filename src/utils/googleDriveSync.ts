@@ -472,6 +472,7 @@ export async function syncFirmCloudVault(
     const vaultFileName = `vyapar_vault_${firmId}.json`;
     let remoteVault: FirmCloudVaultData | null = null;
     let serverSyncSuccess = false;
+    let serverErrorMessage: string | undefined = undefined;
     let serverActiveDevices: RegisteredDevice[] = firmAccount.activeDevices || [];
 
     // 1. PRIMARY: BIDIRECTIONAL SYNC WITH REAL CLOUD SERVER
@@ -495,24 +496,18 @@ export async function syncFirmCloudVault(
           }
         }
         await db.syncQueue.where('status').equals('SYNCED').delete();
+      } else {
+        serverErrorMessage = 'Cloud server returned an incomplete sync response.';
       }
-    } catch (serverErr) {
+    } catch (serverErr: any) {
+      serverErrorMessage = serverErr?.message || 'Cloud server upload failed';
       console.warn('Real Cloud Server sync notice (checking secondary Drive backup):', serverErr);
     }
 
-    // 2. SECONDARY (OPTIONAL): GOOGLE DRIVE APPDATA BACKUP
+    // 2. SECONDARY (OPTIONAL): GOOGLE DRIVE APPDATA BACKUP (only if an active Drive token already exists — never trigger unexpected sign-in popups)
     let existingDriveFileId: string | undefined = firmAccount.cloudFileId;
     let activeToken = getInMemoryAccessToken() || firmAccount.accessToken;
-
-    if (!activeToken && Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android') {
-      try {
-        const res = await GoogleSignIn.signIn();
-        if (res?.accessToken) {
-          activeToken = res.accessToken;
-          setInMemoryAccessToken(res.accessToken, 3600);
-        }
-      } catch (_) {}
-    }
+    let driveSyncSuccess = false;
 
     if (activeToken && !activeToken.startsWith('sim_gtoken')) {
       try {
@@ -578,7 +573,7 @@ export async function syncFirmCloudVault(
     if (activeToken && !activeToken.startsWith('sim_gtoken')) {
       try {
         if (existingDriveFileId) {
-          await fetch(`https://www.googleapis.com/upload/drive/v3/files/${existingDriveFileId}?uploadType=media`, {
+          const patchRes = await fetch(`https://www.googleapis.com/upload/drive/v3/files/${existingDriveFileId}?uploadType=media`, {
             method: 'PATCH',
             headers: {
               Authorization: `Bearer ${activeToken}`,
@@ -586,6 +581,7 @@ export async function syncFirmCloudVault(
             },
             body: JSON.stringify(mergedVault),
           });
+          if (patchRes.ok) driveSyncSuccess = true;
         } else {
           const metadata = { name: vaultFileName, parents: ['appDataFolder'] };
           const form = new FormData();
@@ -599,6 +595,7 @@ export async function syncFirmCloudVault(
           if (createRes.ok) {
             const createData = await createRes.json();
             existingDriveFileId = createData.id;
+            driveSyncSuccess = true;
           }
         }
       } catch (uploadErr) {
@@ -606,7 +603,29 @@ export async function syncFirmCloudVault(
       }
     }
 
-    // 4. UPDATE FIRM CLOUD ACCOUNT STATUS TO CONNECTED & SYNCED
+    // 4. UPDATE STATUS HONESTLY (Never report CONNECTED / Synced if upload failed!)
+    const remainingPending = await db.syncQueue.where('status').equals('PENDING').count();
+    if (!serverSyncSuccess && !driveSyncSuccess) {
+      const errMsg = serverErrorMessage || 'Could not upload to cloud server. Changes remain safely queued on this device.';
+      await onProfileUpdate({
+        firmCloudAccount: {
+          ...firmAccount,
+          cloudConnectionStatus: 'ERROR',
+          cloudFileId: existingDriveFileId || firmAccount.cloudFileId,
+          errorMessage: errMsg,
+        },
+      });
+      return {
+        status: 'ERROR',
+        lastSyncAt: firmAccount.cloudLastSyncAt,
+        accountEmail: cloudEmail,
+        firmId,
+        pendingQueueCount: remainingPending,
+        activeDevicesCount: firmAccount.activeDevices?.length || 1,
+        errorMessage: errMsg,
+      };
+    }
+
     const nowIso = new Date().toISOString();
     const updatedAccount: FirmCloudAccount = {
       ...firmAccount,
@@ -628,7 +647,7 @@ export async function syncFirmCloudVault(
       lastSyncAt: nowIso,
       accountEmail: cloudEmail,
       firmId,
-      pendingQueueCount: 0,
+      pendingQueueCount: remainingPending,
       activeDevicesCount: mergedVault.activeDevices.length,
     };
   } catch (err: any) {

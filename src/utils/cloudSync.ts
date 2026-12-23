@@ -59,8 +59,8 @@ async function singleFetch(url: string, options: CloudFetchOptions = {}): Promis
         method,
         headers,
         data: dataPayload,
-        connectTimeout: 8000,
-        readTimeout: 20000,
+        connectTimeout: 20000,
+        readTimeout: 60000,
       });
 
       if (res.status > 0) {
@@ -73,7 +73,11 @@ async function singleFetch(url: string, options: CloudFetchOptions = {}): Promis
               try {
                 return JSON.parse(res.data);
               } catch {
-                return res.data;
+                throw new Error(
+                  res.status >= 500
+                    ? `Cloud server is waking up or returned HTTP ${res.status}. Please retry in 15 seconds.`
+                    : `Unexpected server response (HTTP ${res.status}).`
+                );
               }
             }
             return res.data;
@@ -102,7 +106,19 @@ async function singleFetch(url: string, options: CloudFetchOptions = {}): Promis
     ok: res.ok,
     status: res.status,
     statusText: res.statusText,
-    json: async () => res.json(),
+    json: async () => {
+      const text = await res.text();
+      if (!text) return {};
+      try {
+        return JSON.parse(text);
+      } catch {
+        throw new Error(
+          res.status >= 500
+            ? `Cloud server is waking up or returned HTTP ${res.status}. Please retry in 15 seconds.`
+            : `Unexpected server response (HTTP ${res.status}).`
+        );
+      }
+    },
   };
 }
 
@@ -114,7 +130,18 @@ export async function cloudFetch(url: string, options: CloudFetchOptions = {}): 
     }
     throw new Error(`Server returned HTTP ${res.status}`);
   } catch (err: any) {
-    // Intelligent auto-fallback: if the primary URL fails, try alternate route (Local Wi-Fi or Live Tunnel)
+    // 1. Retry once after brief pause on transient Render cold-start / 502 / 503 / 504 errors
+    if (url.startsWith(DEFAULT_PUBLIC_CLOUD_URL) && !options.signal?.aborted) {
+      await new Promise((r) => setTimeout(r, 2500));
+      try {
+        const retryRes = await singleFetch(url, options);
+        if (retryRes.ok || (retryRes.status >= 400 && retryRes.status < 500)) {
+          return retryRes;
+        }
+      } catch (_) {}
+    }
+
+    // 2. Intelligent auto-fallback: if a custom/local URL fails, try permanent Render cloud
     try {
       const parsed = new URL(url);
       let fallbackBase: string | null = null;
@@ -296,11 +323,46 @@ export async function authenticateFirmOnCloud(
     throw new Error(errorData.error || `Authentication failed with HTTP ${res.status}`);
   }
 
+  const cleanFirmId = firmId.trim();
   const data = await res.json();
   if (data.token) {
-    setCloudAuthToken(firmId, data.token);
+    setCloudAuthToken(cleanFirmId, data.token);
+    if (data.firmId && data.firmId !== cleanFirmId) {
+      setCloudAuthToken(data.firmId, data.token);
+    }
   }
   return data;
+}
+
+/**
+ * Updates the firm's Owner PIN on the cloud server so other devices can still join/login.
+ */
+export async function updateFirmPinOnCloud(
+  firmId: string,
+  newPin: string,
+  currentPin?: string
+): Promise<{ success: boolean; error?: string }> {
+  const baseUrl = getCloudServerUrl();
+  const cleanFirmId = firmId.trim();
+  const token = getCloudAuthToken(cleanFirmId);
+  try {
+    const res = await cloudFetch(`${baseUrl}/api/firm/update-pin`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
+        'x-firm-id': cleanFirmId,
+      },
+      body: { firmId: cleanFirmId, newPin: newPin.trim(), currentPin: currentPin?.trim() },
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      return { success: false, error: errData.error || `HTTP ${res.status}` };
+    }
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Network error updating PIN on cloud' };
+  }
 }
 
 /**
@@ -354,22 +416,34 @@ export async function syncFirmWithCloudServer(
     const firms = await db.firms.toArray();
     const coWorkers = await db.coWorkers.toArray();
     const localVault = { parties, transactions, items, bankAccounts, firms, coWorkers };
+    let lastAuthErr: string | null = null;
 
     try {
-      const initRes = await initFirmOnCloud(
-        firmId,
-        profile?.businessName || 'MS Shopping',
-        profile?.securityPin || '1234',
-        localVault
-      );
-      token = initRes.token;
-    } catch {
-      try {
-        const authRes = await authenticateFirmOnCloud(firmId, profile?.securityPin || '1234');
-        token = authRes.token;
-      } catch (authErr) {
-        console.warn('Auto cloud auth fallback error:', authErr);
+      const authRes = await authenticateFirmOnCloud(firmId, profile?.securityPin || '1234');
+      token = authRes.token;
+    } catch (authErr: any) {
+      lastAuthErr = authErr?.message || null;
+      // Only try init if firm doesn't exist yet (404)
+      if (lastAuthErr && /does not exist|404|not found/i.test(lastAuthErr)) {
+        try {
+          const initRes = await initFirmOnCloud(
+            firmId,
+            profile?.businessName || 'Shadab Computers',
+            profile?.securityPin || '1234',
+            localVault
+          );
+          token = initRes.token;
+          lastAuthErr = null;
+        } catch (initErr: any) {
+          lastAuthErr = initErr?.message || lastAuthErr;
+        }
       }
+    }
+
+    if (!token) {
+      throw new Error(
+        lastAuthErr || 'Cloud authentication failed. Check Firm ID, Master PIN, and internet connection.'
+      );
     }
   }
 
@@ -377,6 +451,9 @@ export async function syncFirmWithCloudServer(
   const allLocalTxs = await db.transactions.toArray();
   const allLocalParties = await db.parties.toArray();
   const allLocalWorkers = await db.coWorkers.toArray();
+  const allLocalItems = await db.items.toArray();
+  const allLocalBanks = await db.bankAccounts.toArray();
+  const allLocalFirms = await db.firms.toArray();
 
   let res = await cloudFetch(`${baseUrl}/api/firm/sync`, {
     method: 'POST',
@@ -392,35 +469,37 @@ export async function syncFirmWithCloudServer(
       localTransactions: allLocalTxs,
       localParties: allLocalParties,
       localCoWorkers: allLocalWorkers,
+      localItems: allLocalItems,
+      localBankAccounts: allLocalBanks,
+      localFirms: allLocalFirms,
     },
   });
 
   // If 401 or 403, clear stale token, re-authenticate immediately, and retry once
   if (!res.ok && (res.status === 401 || res.status === 403)) {
     clearCloudAuthToken(firmId);
-    try {
-      const profile = await db.businessProfile.toArray().then((p) => p[0]);
-      const authRes = await authenticateFirmOnCloud(firmId, profile?.securityPin || '1234');
-      token = authRes.token;
-      res = await cloudFetch(`${baseUrl}/api/firm/sync`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Authorization': `Bearer ${token}`,
-          'x-firm-id': firmId,
-        },
-        body: {
-          firmId,
-          deviceId,
-          pendingQueue,
-          localTransactions: allLocalTxs,
-          localParties: allLocalParties,
-          localCoWorkers: allLocalWorkers,
-        },
-      });
-    } catch (retryErr) {
-      console.warn('Re-authentication retry failed:', retryErr);
-    }
+    const profile = await db.businessProfile.toArray().then((p) => p[0]);
+    const authRes = await authenticateFirmOnCloud(firmId, profile?.securityPin || '1234');
+    token = authRes.token;
+    res = await cloudFetch(`${baseUrl}/api/firm/sync`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${token}`,
+        'x-firm-id': firmId,
+      },
+      body: {
+        firmId,
+        deviceId,
+        pendingQueue,
+        localTransactions: allLocalTxs,
+        localParties: allLocalParties,
+        localCoWorkers: allLocalWorkers,
+        localItems: allLocalItems,
+        localBankAccounts: allLocalBanks,
+        localFirms: allLocalFirms,
+      },
+    });
   }
 
   if (!res.ok) {
@@ -626,15 +705,63 @@ export async function hydrateDexieWithCloudVault(
         await db.conflictRecords.clear();
       }
 
-      // Hydrate Firms (Preserving exact IDs so transaction/party foreign keys remain intact)
-      if (Array.isArray(vault.firms) && vault.firms.length > 0) {
-        if (clearExisting) {
-          await db.firms.bulkAdd(vault.firms);
-        } else {
-          for (const f of vault.firms) {
-            await db.firms.put(f);
+      const dedupeRecordsById = (
+        records: any[],
+        getIdentityKey: (r: any) => string
+      ): any[] => {
+        const result: any[] = [];
+        const indexById = new Map<any, number>();
+        let maxId = records.reduce(
+          (m, r) => (typeof r?.id === 'number' && Number.isFinite(r.id) && r.id > m ? r.id : m),
+          0
+        );
+
+        for (const rec of records) {
+          if (!rec || typeof rec !== 'object') continue;
+          if (rec.id === undefined || rec.id === null) {
+            result.push(rec);
+            continue;
+          }
+          if (!indexById.has(rec.id)) {
+            indexById.set(rec.id, result.length);
+            result.push(rec);
+            continue;
+          }
+          const existingIdx = indexById.get(rec.id)!;
+          const existing = result[existingIdx];
+          const existingKey = getIdentityKey(existing);
+          const nextKey = getIdentityKey(rec);
+          const existingCode = String(existing.accountCode || '').trim().toLowerCase();
+          const nextCode = String(rec.accountCode || '').trim().toLowerCase();
+          const isSameEntity =
+            (existingKey && nextKey && existingKey === nextKey) ||
+            (existingCode && nextCode && existingCode === nextCode);
+
+          if (isSameEntity) {
+            const existingTs = Date.parse(existing.updatedAt || existing.lastReminderSentAt || '') || 0;
+            const nextTs = Date.parse(rec.updatedAt || rec.lastReminderSentAt || '') || 0;
+            if (nextTs >= existingTs) {
+              result[existingIdx] = { ...existing, ...rec };
+            }
+          } else {
+            maxId += 1;
+            const reassigned = { ...rec, id: maxId };
+            indexById.set(maxId, result.length);
+            result.push(reassigned);
           }
         }
+        return result;
+      };
+
+      const normText = (v: any) =>
+        String(v || '')
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, ' ');
+
+      // Hydrate Firms (deduped + bulkPut prevents ConstraintError/BulkError on duplicate IDs during Join Firm)
+      if (Array.isArray(vault.firms) && vault.firms.length > 0) {
+        await db.firms.bulkPut(dedupeRecordsById(vault.firms, (f) => normText(f.name)));
       } else if (clearExisting) {
         await db.firms.add({
           name: realFirmName,
@@ -649,57 +776,29 @@ export async function hydrateDexieWithCloudVault(
 
       // Hydrate Bank Accounts
       if (Array.isArray(vault.bankAccounts) && vault.bankAccounts.length > 0) {
-        if (clearExisting) {
-          await db.bankAccounts.bulkAdd(vault.bankAccounts);
-        } else {
-          for (const b of vault.bankAccounts) {
-            await db.bankAccounts.put(b);
-          }
-        }
+        await db.bankAccounts.bulkPut(dedupeRecordsById(vault.bankAccounts, (b) => normText(b.accountName)));
       }
 
       // Hydrate Parties
       if (Array.isArray(vault.parties) && vault.parties.length > 0) {
-        if (clearExisting) {
-          await db.parties.bulkAdd(vault.parties);
-        } else {
-          for (const p of vault.parties) {
-            await db.parties.put(p);
-          }
-        }
+        await db.parties.bulkPut(dedupeRecordsById(vault.parties, (p) => normText(p.name)));
       }
 
       // Hydrate Items
       if (Array.isArray(vault.items) && vault.items.length > 0) {
-        if (clearExisting) {
-          await db.items.bulkAdd(vault.items);
-        } else {
-          for (const item of vault.items) {
-            await db.items.put(item);
-          }
-        }
+        await db.items.bulkPut(dedupeRecordsById(vault.items, (i) => normText(i.name)));
       }
 
       // Hydrate Transactions (All sales, invoices, purchases, payments, receipts, expenses, daybook)
       if (Array.isArray(vault.transactions) && vault.transactions.length > 0) {
-        if (clearExisting) {
-          await db.transactions.bulkAdd(vault.transactions);
-        } else {
-          for (const tx of vault.transactions) {
-            await db.transactions.put(tx);
-          }
-        }
+        await db.transactions.bulkPut(
+          dedupeRecordsById(vault.transactions, (t) => normText(t.voucherNumber || t.invoiceNo))
+        );
       }
 
       // Hydrate CoWorkers
       if (Array.isArray(vault.coWorkers) && vault.coWorkers.length > 0) {
-        if (clearExisting) {
-          await db.coWorkers.bulkAdd(vault.coWorkers);
-        } else {
-          for (const w of vault.coWorkers) {
-            await db.coWorkers.put(w);
-          }
-        }
+        await db.coWorkers.bulkPut(dedupeRecordsById(vault.coWorkers, (w) => normText(w.name)));
       }
 
       // Setup connected Business Profile
@@ -839,6 +938,8 @@ export async function populateDexieWithRemoteVault(
       items: vault.items || [],
       bankAccounts: vault.bankAccounts || [],
       firms: vault.firms || [],
+      deletedTxnKeys: vault.deletedTxnKeys || [],
+      deletedPartyKeys: vault.deletedPartyKeys || [],
       lastUpdatedByDevice: vault.lastUpdatedByDevice,
     },
     localDeviceId

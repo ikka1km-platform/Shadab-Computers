@@ -66,14 +66,20 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
       const res = await authenticateFirmOnCloud(cleanFirmId, cloudPin.trim());
       let vault = res.vault;
       if (!vault) {
-        vault = await downloadCloudVault(cleanFirmId);
+        vault = await downloadCloudVault(res.firmId || cleanFirmId);
       }
       if (!vault) {
         throw new Error('Firm authenticated, but could not download firm data.');
       }
       vault.firmId = vault.firmId || res.firmId || cleanFirmId;
       setCloudJoinMsg(`✓ Authenticated with ${res.firmName || cleanFirmId}! Hydrating business data...`);
-      await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true });
+      const userSession = {
+        type: res.role === 'Owner' ? 'OWNER' : 'COWORKER',
+        id: res.workerId,
+        name: res.workerName || (res.role === 'Owner' ? `${res.firmName || cleanFirmId} (Admin)` : 'Staff'),
+        role: res.role || 'Owner',
+      };
+      await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true, userSession });
     } catch (err: any) {
       console.error('Cloud join error:', err);
       setError(`Failed to join firm: ${err.message || err}`);

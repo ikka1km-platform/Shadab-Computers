@@ -1,4 +1,4 @@
-import { db, updateBankAccountBalances } from '../db/db';
+import { db, updateBankAccountBalances, updatePartyBalance } from '../db/db';
 import { Party, Transaction, Item, BusinessProfile, Firm, BankAccount, CoWorker } from '../types';
 
 export interface BackupData {
@@ -223,15 +223,19 @@ export async function restoreFromBackup(
     await db.businessProfile.clear();
     await db.coWorkers.clear();
 
-    if (parsed.parties?.length) await db.parties.bulkAdd(parsed.parties);
-    if (parsed.transactions?.length) await db.transactions.bulkAdd(parsed.transactions);
-    if (parsed.items?.length) await db.items.bulkAdd(parsed.items);
-    if (parsed.firms?.length) await db.firms.bulkAdd(parsed.firms);
-    if (parsed.bankAccounts?.length) await db.bankAccounts.bulkAdd(parsed.bankAccounts);
-    if (parsed.businessProfile?.length) await db.businessProfile.bulkAdd(parsed.businessProfile);
-    if (parsed.coWorkers?.length) await db.coWorkers.bulkAdd(parsed.coWorkers);
+    if (parsed.parties?.length) await db.parties.bulkPut(parsed.parties);
+    if (parsed.transactions?.length) await db.transactions.bulkPut(parsed.transactions);
+    if (parsed.items?.length) await db.items.bulkPut(parsed.items);
+    if (parsed.firms?.length) await db.firms.bulkPut(parsed.firms);
+    if (parsed.bankAccounts?.length) await db.bankAccounts.bulkPut(parsed.bankAccounts);
+    if (parsed.businessProfile?.length) await db.businessProfile.bulkPut(parsed.businessProfile);
+    if (parsed.coWorkers?.length) await db.coWorkers.bulkPut(parsed.coWorkers);
   });
 
+  const restoredParties = await db.parties.toArray();
+  for (const p of restoredParties) {
+    if (p.id) await updatePartyBalance(p.id);
+  }
   await updateBankAccountBalances();
 
   return {
