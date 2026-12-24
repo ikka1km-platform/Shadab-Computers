@@ -1,7 +1,7 @@
 import { db, getOrCreateDeviceId, updatePartyBalance, updateBankAccountBalances } from '../db/db';
 import { BusinessProfile, RegisteredDevice, CoWorker, FirmCloudAccount } from '../types';
 import { mergeRemoteFirmVaultData } from './cloudConflictResolver';
-import { markAllFirestoreCursorsNow } from './firestoreRealtimeSync';
+import { markAllFirestoreCursorsNow, setFirestoreOutboundSuppressed, stopFirestoreRealtimeSync } from './firestoreRealtimeSync';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { saveUserSession, setMobileLoggedIn } from './userSession';
 
@@ -667,8 +667,14 @@ export async function hydrateDexieWithCloudVault(
 
   console.log(`[CloudSync] Starting Dexie hydration for firm: ${vault.firmId} (clearExisting=${clearExisting})`);
 
-  // Step 1: Immediately clear local pending queue so NO stale demo records get pushed to the cloud
-  await db.syncQueue.clear();
+  // CRITICAL: Stop live Firestore sync and suppress outbound hooks during full clear()+bulkPut()
+  // so clearing local IndexedDB never sends soft-delete tombstones to Firestore!
+  stopFirestoreRealtimeSync();
+  setFirestoreOutboundSuppressed(true);
+
+  try {
+    // Step 1: Immediately clear local pending queue so NO stale demo records get pushed to the cloud
+    await db.syncQueue.clear();
 
   // Step 2: Determine authoritative firm name and primary profile attributes
   const realFirmName =
@@ -899,6 +905,9 @@ export async function hydrateDexieWithCloudVault(
       console.log('[CloudSync] Hydration finished successfully. Reloading application...');
       window.location.reload();
     }
+  }
+  } finally {
+    setFirestoreOutboundSuppressed(false);
   }
 }
 

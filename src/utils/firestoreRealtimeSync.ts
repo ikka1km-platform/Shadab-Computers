@@ -41,7 +41,12 @@ let activeFirmId: string | null = null;
 let activeUnsubscribers: Unsubscribe[] = [];
 let hooksAttached = false;
 let isApplyingRemote = false;
+let suppressOutbound = false;
 let currentStatus: FirestoreLiveStatus = 'DISCONNECTED';
+
+export function setFirestoreOutboundSuppressed(suppressed: boolean) {
+  suppressOutbound = suppressed;
+}
 let lastStatusDetail: string | undefined;
 const statusListeners = new Set<StatusListener>();
 const pendingPartyRecalcs = new Set<number>();
@@ -262,7 +267,7 @@ async function pushRecordToFirestore(
   record: Record<string, any>,
   primKey: any
 ): Promise<void> {
-  if (!activeFirmId || isApplyingRemote) return;
+  if (!activeFirmId || isApplyingRemote || suppressOutbound) return;
   try {
     await ensureFirebaseSignedIn();
     const fdb = getFirebaseDb();
@@ -283,7 +288,7 @@ async function pushDeleteTombstoneToFirestore(
   record: Record<string, any> | undefined,
   primKey: any
 ): Promise<void> {
-  if (!activeFirmId || isApplyingRemote) return;
+  if (!activeFirmId || isApplyingRemote || suppressOutbound) return;
   try {
     await ensureFirebaseSignedIn();
     const fdb = getFirebaseDb();
@@ -322,14 +327,14 @@ function attachDexieLiveHooksOnce() {
     if (!dexieTable?.hook) continue;
 
     dexieTable.hook('creating', function (this: any, _primKey: any, obj: any) {
-      if (isApplyingRemote || !activeFirmId) return;
+      if (isApplyingRemote || suppressOutbound || !activeFirmId) return;
       const deviceId = getOrCreateDeviceId();
       if (!obj.syncUid) {
         const rand = Math.random().toString(36).slice(2, 6);
         obj.syncUid = `${TABLE_PREFIX[tableName]}_${deviceId.slice(-6)}_${Date.now()}_${rand}`.slice(0, 150);
       }
       this.onsuccess = function (insertedKey: any) {
-        if (isApplyingRemote || !activeFirmId) return;
+        if (isApplyingRemote || suppressOutbound || !activeFirmId) return;
         const snapshot = { ...obj, id: insertedKey };
         setTimeout(() => {
           void pushRecordToFirestore(tableName, snapshot, insertedKey);
@@ -338,7 +343,7 @@ function attachDexieLiveHooksOnce() {
     });
 
     dexieTable.hook('updating', function (this: any, modifications: any, primKey: any, obj: any) {
-      if (isApplyingRemote || !activeFirmId) return;
+      if (isApplyingRemote || suppressOutbound || !activeFirmId) return;
       // Ignore balance-recalculation-only updates to save free writes and avoid loops
       const modKeys = Object.keys(modifications || {});
       if (
@@ -349,7 +354,7 @@ function attachDexieLiveHooksOnce() {
       }
       const capturedObj = { ...obj, ...modifications, id: primKey };
       setTimeout(() => {
-        if (isApplyingRemote || !activeFirmId) return;
+        if (isApplyingRemote || suppressOutbound || !activeFirmId) return;
         void (async () => {
           const latest = (await dexieTable.get(primKey)) || capturedObj;
           if (!latest.syncUid) {
@@ -361,7 +366,7 @@ function attachDexieLiveHooksOnce() {
     });
 
     dexieTable.hook('deleting', function (this: any, primKey: any, obj: any) {
-      if (isApplyingRemote || !activeFirmId) return;
+      if (isApplyingRemote || suppressOutbound || !activeFirmId) return;
       const captured = obj ? { ...obj } : undefined;
       setTimeout(() => {
         void pushDeleteTombstoneToFirestore(tableName, captured, primKey);

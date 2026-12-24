@@ -1,5 +1,6 @@
 import { db, updateBankAccountBalances, updatePartyBalance } from '../db/db';
 import { Party, Transaction, Item, BusinessProfile, Firm, BankAccount, CoWorker } from '../types';
+import { setFirestoreOutboundSuppressed } from './firestoreRealtimeSync';
 
 export interface BackupData {
   appName: string;
@@ -214,6 +215,9 @@ export async function restoreFromBackup(
   }
 
   // Clear existing data inside a transaction
+  // Suppress outbound Firestore hooks while clearing/replacing local tables from a backup file
+  setFirestoreOutboundSuppressed(true);
+  try {
   await db.transaction('rw', [db.parties, db.transactions, db.items, db.firms, db.bankAccounts, db.businessProfile, db.coWorkers], async () => {
     await db.parties.clear();
     await db.transactions.clear();
@@ -237,6 +241,9 @@ export async function restoreFromBackup(
     if (p.id) await updatePartyBalance(p.id);
   }
   await updateBankAccountBalances();
+  } finally {
+    setFirestoreOutboundSuppressed(false);
+  }
 
   return {
     parties: parsed.parties?.length || 0,

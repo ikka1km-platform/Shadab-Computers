@@ -17,7 +17,7 @@ import {
 import { BusinessProfile, CoWorker } from '../../types';
 import { UserSession } from '../../utils/userSession';
 import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault } from '../../utils/cloudSync';
-import { downloadVaultFromFirestore } from '../../utils/firestoreRealtimeSync';
+import { downloadVaultFromFirestore, stopFirestoreRealtimeSync } from '../../utils/firestoreRealtimeSync';
 
 interface MobileLoginScreenProps {
   profile?: BusinessProfile;
@@ -62,6 +62,7 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
     }
     setCloudJoinLoading(true);
     setCloudJoinMsg('Connecting to live cloud database...');
+    stopFirestoreRealtimeSync();
     try {
       const cleanFirmId = cloudFirmId.trim().toUpperCase();
       let vault: any = null;
