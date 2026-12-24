@@ -1,6 +1,7 @@
 import { db, getOrCreateDeviceId, updatePartyBalance, updateBankAccountBalances } from '../db/db';
 import { BusinessProfile, RegisteredDevice, CoWorker, FirmCloudAccount } from '../types';
 import { mergeRemoteFirmVaultData } from './cloudConflictResolver';
+import { markAllFirestoreCursorsNow } from './firestoreRealtimeSync';
 import { Capacitor, CapacitorHttp } from '@capacitor/core';
 import { saveUserSession, setMobileLoggedIn } from './userSession';
 
@@ -889,6 +890,9 @@ export async function hydrateDexieWithCloudVault(
         window.history.replaceState({}, document.title, window.location.pathname);
       }
     } catch {}
+
+    // Mark Firestore delta cursors to now so the reload doesn't re-read all hydrated records
+    markAllFirestoreCursorsNow(vault.firmId, Date.now());
 
     // Step 6: Trigger clean interface reload so all LiveQueries & memory state reflect hydrated records
     if (forceReload) {

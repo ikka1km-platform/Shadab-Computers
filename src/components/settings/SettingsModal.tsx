@@ -67,6 +67,7 @@ import {
   checkCloudHealth,
   updateFirmPinOnCloud
 } from '../../utils/cloudSync';
+import { updateFirmPinOnFirestore } from '../../utils/firestoreRealtimeSync';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -597,11 +598,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         isPinLockEnabled,
       });
       if (profile?.firmId) {
-        const cloudPinRes = await updateFirmPinOnCloud(profile.firmId, cleanPin, oldPin);
-        if (cloudPinRes.success) {
+        const [fsPinRes, cloudPinRes] = await Promise.all([
+          updateFirmPinOnFirestore(profile.firmId, cleanPin, oldPin),
+          updateFirmPinOnCloud(profile.firmId, cleanPin, oldPin),
+        ]);
+        if (fsPinRes.success || cloudPinRes.success) {
           setPinSuccessMsg(`✓ Master PIN updated to "${cleanPin}" on this device and Cloud!`);
         } else {
-          setPinSuccessMsg(`✓ Saved locally to "${cleanPin}". (Cloud PIN update: ${cloudPinRes.error || 'retry when online'})`);
+          setPinSuccessMsg(`✓ Saved locally to "${cleanPin}". (Cloud PIN update: ${fsPinRes.error || cloudPinRes.error || 'retry when online'})`);
         }
       } else {
         setPinSuccessMsg(`✓ Master PIN updated to "${cleanPin}"! Saved successfully.`);

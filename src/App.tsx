@@ -36,7 +36,8 @@ import { NewCompanyModal } from './components/common/NewCompanyModal';
 import { ConflictReviewModal } from './components/common/ConflictReviewModal';
 import { performDailyAutoBackup } from './utils/backupRestore';
 import { syncFirmCloudVault, acceptWorkerCloudInvitation } from './utils/googleDriveSync';
-import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault, getCloudServerUrl } from './utils/cloudSync';
+import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault } from './utils/cloudSync';
+import { startFirestoreRealtimeSync, stopFirestoreRealtimeSync, getFirestoreLiveStatus } from './utils/firestoreRealtimeSync';
 import { useBackNavigation, BackGestureFeedbackOverlay } from './utils/backNavigation';
 import { FloatingActionBar } from './components/common/FloatingActionBar';
 import { DailyDebtorsPdfModal } from './components/importer/DailyDebtorsPdfModal';
@@ -206,7 +207,7 @@ export const App: React.FC = () => {
     address: 'Shop #12, Commercial Market, Main Road, New Delhi',
     gstin: '07AAAAA0000A1Z5',
     upiId: 'sunil.verma@upi',
-    currencySymbol: '₹',
+    currencySymbol: 'â‚¹',
   };
 
   useEffect(() => {
@@ -216,32 +217,72 @@ export const App: React.FC = () => {
   const handleManualSync = async () => {
     if (!profile) return;
     setIsSyncingCloud(true);
-    let hostName = 'shadab-computers.onrender.com';
+    setSyncToastMessage('ðŸ”„ Syncing live database...');
     try {
-      hostName = new URL(getCloudServerUrl()).hostname;
-    } catch {}
-    setSyncToastMessage(`🔄 Syncing with Cloud (${hostName})...`);
-    try {
-      await syncFirmCloudVault(profile, handleSaveProfile);
-      setSyncToastMessage('✓ Cloud Synced! Latest bills & parties up to date.');
+      const sessionRole: 'Owner' | 'Staff' = activeSession?.role === 'Owner' || !activeSession ? 'Owner' : 'Staff';
+      const fsOk = profile.firmId
+        ? await startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', sessionRole)
+        : false;
+      if (fsOk) {
+        setSyncToastMessage('âœ“ Live Cloud Sync Active! Real-time (<1s) across devices.');
+      } else {
+        await syncFirmCloudVault(profile, handleSaveProfile);
+        setSyncToastMessage('âœ“ Cloud Synced! Latest bills & parties up to date.');
+      }
       setTimeout(() => setSyncToastMessage(null), 3500);
     } catch (e: any) {
       console.error('Manual sync error:', e);
-      setSyncToastMessage(`⚠ Sync: ${e.message || 'Updated'}`);
+      setSyncToastMessage(`âš  Sync: ${e.message || 'Updated'}`);
       setTimeout(() => setSyncToastMessage(null), 4000);
     } finally {
       setIsSyncingCloud(false);
     }
   };
 
-  // Auto Cloud Sync & Online Reconnect Worker
+  // Auto Cloud Sync & Realtime Firestore Live Sync Worker (<1s push/pull across all devices)
   useEffect(() => {
-    if (!profile?.firmCloudAccount || profile.firmCloudAccount.cloudConnectionStatus === 'DISCONNECTED') {
+    if (!profile?.firmId) {
+      stopFirestoreRealtimeSync();
       return;
+    }
+
+    const sessionRole: 'Owner' | 'Staff' = activeSession?.role === 'Owner' || !activeSession ? 'Owner' : 'Staff';
+    let cancelled = false;
+
+    void startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', sessionRole).then((ok) => {
+      if (!ok || cancelled) return;
+      if (profile.firmCloudAccount?.cloudConnectionStatus !== 'CONNECTED') {
+        void handleSaveProfile({
+          firmCloudAccount: {
+            ...(profile.firmCloudAccount || {
+              firmId: profile.firmId!,
+              cloudProvider: 'GOOGLE_DRIVE',
+              cloudAccountEmail: `${profile.firmId!.toLowerCase()}@vyapaar-cloud.internal`,
+              cloudSyncCursor: Date.now(),
+              cloudSyncVersion: 1,
+              cloudDeviceId: 'DEV_LOCAL',
+              cloudOwnerDeviceId: 'DEV_LOCAL',
+              activeDevices: [],
+              autoSyncEnabled: true,
+            }),
+            cloudConnectionStatus: 'CONNECTED',
+            cloudLastSyncAt: new Date().toISOString(),
+            errorMessage: undefined,
+          },
+        });
+      }
+    });
+
+    if (!profile?.firmCloudAccount || profile.firmCloudAccount.cloudConnectionStatus === 'DISCONNECTED') {
+      return () => {
+        cancelled = true;
+      };
     }
 
     const runSync = async () => {
       if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+      // When permanent Firestore live sync is active, skip legacy Render polling so stale Render restarts never overwrite live data
+      if (getFirestoreLiveStatus().status === 'LIVE') return;
       try {
         setIsSyncingCloud(true);
         await syncFirmCloudVault(profile, handleSaveProfile);
@@ -253,7 +294,8 @@ export const App: React.FC = () => {
     };
 
     const handleOnline = () => {
-      console.log('Internet reconnected. Syncing queue...');
+      console.log('Internet reconnected. Reconnecting realtime sync...');
+      void startFirestoreRealtimeSync(profile.firmId!, profile.securityPin || '1234', sessionRole);
       runSync();
     };
 
@@ -266,10 +308,11 @@ export const App: React.FC = () => {
     }, 30000);
 
     return () => {
+      cancelled = true;
       window.removeEventListener('online', handleOnline);
       clearInterval(interval);
     };
-  }, [profile?.firmCloudAccount?.cloudConnectionStatus, profile?.firmCloudAccount?.autoSyncEnabled, profile?.firmId]);
+  }, [profile?.firmCloudAccount?.cloudConnectionStatus, profile?.firmCloudAccount?.autoSyncEnabled, profile?.firmId, profile?.securityPin, activeSession?.role]);
 
   // Background Daily Auto-Backup Worker
   useEffect(() => {
@@ -333,7 +376,7 @@ export const App: React.FC = () => {
                 };
                 setActiveSession(newSession);
                 saveUserSession(newSession);
-                setSyncToastMessage(`✓ Welcome to ${res.firmName}! Authenticated as ${res.workerName}.`);
+                setSyncToastMessage(`âœ“ Welcome to ${res.firmName}! Authenticated as ${res.workerName}.`);
                 setTimeout(() => setSyncToastMessage(null), 5000);
               }
             })
@@ -1280,7 +1323,7 @@ export const App: React.FC = () => {
           firms={firms}
           bankAccounts={bankAccounts}
           onSuccess={(stats) => {
-            setSyncToastMessage(`✓ Synced ${stats.salesCreated} sales (+₹${stats.totalSalesAmount.toLocaleString()}) from Daily PDF`);
+            setSyncToastMessage(`âœ“ Synced ${stats.salesCreated} sales (+â‚¹${stats.totalSalesAmount.toLocaleString()}) from Daily PDF`);
             setTimeout(() => setSyncToastMessage(null), 4000);
           }}
           onOpenManualPayment={(partyName, suggestedAmt) => {

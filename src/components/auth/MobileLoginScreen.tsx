@@ -17,6 +17,7 @@ import {
 import { BusinessProfile, CoWorker } from '../../types';
 import { UserSession } from '../../utils/userSession';
 import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault } from '../../utils/cloudSync';
+import { downloadVaultFromFirestore } from '../../utils/firestoreRealtimeSync';
 
 interface MobileLoginScreenProps {
   profile?: BusinessProfile;
@@ -60,24 +61,52 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
       return;
     }
     setCloudJoinLoading(true);
-    setCloudJoinMsg('Connecting to cloud server...');
+    setCloudJoinMsg('Connecting to live cloud database...');
     try {
       const cleanFirmId = cloudFirmId.trim().toUpperCase();
-      const res = await authenticateFirmOnCloud(cleanFirmId, cloudPin.trim());
-      let vault = res.vault;
-      if (!vault) {
-        vault = await downloadCloudVault(res.firmId || cleanFirmId);
+      let vault: any = null;
+      let resFirmName = 'Shadab Computers';
+      let resRole: 'Owner' | 'Staff' = 'Owner';
+      let resWorkerId: any = undefined;
+      let resWorkerName: string | undefined = undefined;
+
+      // 1. PRIMARY: Permanent real-time Firebase Firestore database (<1s sync, never resets)
+      try {
+        vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Owner');
+        if (vault) {
+          resFirmName = vault.firmName || resFirmName;
+          // Best-effort Render auth in background so legacy fallback token stays valid
+          authenticateFirmOnCloud(cleanFirmId, cloudPin.trim()).catch(() => {});
+        }
+      } catch (fsErr: any) {
+        console.warn('[JoinFirm] Firestore primary join fallback to Render:', fsErr?.message || fsErr);
       }
+
+      // 2. FALLBACK: Render server (e.g., if joining a firm not yet migrated to Firestore)
       if (!vault) {
-        throw new Error('Firm authenticated, but could not download firm data.');
+        setCloudJoinMsg('Connecting to backup cloud server...');
+        const res = await authenticateFirmOnCloud(cleanFirmId, cloudPin.trim());
+        vault = res.vault;
+        if (!vault) {
+          vault = await downloadCloudVault(res.firmId || cleanFirmId);
+        }
+        if (!vault) {
+          throw new Error('Firm authenticated, but could not download firm data.');
+        }
+        vault.firmId = vault.firmId || res.firmId || cleanFirmId;
+        resFirmName = res.firmName || resFirmName;
+        resRole = res.role === 'Owner' ? 'Owner' : 'Staff';
+        resWorkerId = res.workerId;
+        resWorkerName = res.workerName;
       }
-      vault.firmId = vault.firmId || res.firmId || cleanFirmId;
-      setCloudJoinMsg(`✓ Authenticated with ${res.firmName || cleanFirmId}! Hydrating business data...`);
+
+      vault.firmId = vault.firmId || cleanFirmId;
+      setCloudJoinMsg(`✓ Authenticated with ${resFirmName}! Hydrating business data...`);
       const userSession = {
-        type: res.role === 'Owner' ? 'OWNER' : 'COWORKER',
-        id: res.workerId,
-        name: res.workerName || (res.role === 'Owner' ? `${res.firmName || cleanFirmId} (Admin)` : 'Staff'),
-        role: res.role || 'Owner',
+        type: resRole === 'Owner' ? 'OWNER' : 'COWORKER',
+        id: resWorkerId,
+        name: resWorkerName || (resRole === 'Owner' ? `${resFirmName} (Admin)` : 'Staff'),
+        role: resRole,
       };
       await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true, userSession });
     } catch (err: any) {

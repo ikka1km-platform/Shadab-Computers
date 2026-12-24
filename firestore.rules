@@ -1,0 +1,532 @@
+rules_version = '2';
+
+// ===============================================================
+// Assumed Data Model
+// ===============================================================
+//
+// Multi-device Vyapar accounting app (Firebase Spark plan, no Cloud Functions).
+// Auth uses Firebase Anonymous Sign-In (every device has request.auth != null).
+//
+// Collection: firms/{firmId}
+// Document ID: firmId (1..100 chars, matches ^[A-Za-z0-9._-]+$)
+// Fields:
+//   - firmId: string (required, immutable, must equal path {firmId})
+//   - firmName: string (required, 1..120 chars)
+//   - ownerUid: string (required on client create == request.auth.uid; optional on
+//                       admin-seeded docs; immutable on update)
+//   - syncVersion: number (required, 0..1e12, monotonically non-decreasing on update)
+//   - createdAt: timestamp | ISO date string (required, immutable)
+//   - updatedAt: timestamp | ISO date string (required)
+// Access: get by verified firm members only; list denied; create once while !exists;
+//         update by firm members; delete denied.
+//
+// Collection: firms/{firmId}/secrets/auth
+// Document ID: literal "auth" (other secret doc IDs denied by catch-all)
+// Fields:
+//   - ownerPinHash: string (required, 64-char hex SHA-256 of firmId + ":" + ownerPin)
+//   - staffPinHash: string (optional, 64-char hex SHA-256 of firmId + ":" + staffPin; omit if unused)
+//   - ownerUid: string (required on create == request.auth.uid; optional on admin-seeded; immutable)
+//   - updatedAtMs: number (required, epoch ms in (0, 4102444800000), non-decreasing on update)
+//   - currentPinHash: string (forbidden on create; required on update, 64-char hex,
+//                             must match resource.data.ownerPinHash to authorize rotation)
+// Access: read ALWAYS denied (verified server-side via get()/getAfter());
+//         create once by firm creator; update by firm Owner providing currentPinHash;
+//         delete denied.
+//
+// Collection: firms/{firmId}/members/{uid}
+// Document ID: Firebase Anonymous Auth uid of the device
+// Fields:
+//   - uid: string (required, immutable, must equal {uid} and request.auth.uid)
+//   - deviceId: string (required, 1..100 chars)
+//   - role: string (required, immutable, 'Owner' | 'Staff')
+//   - joinPinHash: string (required, immutable, 64-char hex SHA-256 verified against secrets/auth)
+//   - joinedAtMs: number (required, immutable, epoch ms in (0, 4102444800000))
+// Access: get by own uid only (prevents leaking joinPinHash across devices);
+//         list denied; create once with valid role-matching PIN hash;
+//         update own doc only (deviceId only; uid/role/joinPinHash/joinedAtMs immutable);
+//         delete denied.
+//
+// Synced Accounting Subcollections under firms/{firmId}:
+//   - parties/{docId}
+//   - transactions/{docId}
+//   - items/{docId}
+//   - bankAccounts/{docId}
+//   - subFirms/{docId}
+//   - coWorkers/{docId}
+// Document ID: docId (1..150 chars)
+// Common required envelope fields (create & update):
+//   - cloudUpdatedAtMs: number (required, epoch ms in (0, 4102444800000))
+//   - updatedByDevice: string (required, 1..120 chars)
+//   - isDeleted: bool (optional soft-delete tombstone)
+//   - Additional Dexie record keys allowed up to 100 total keys per doc.
+// Domain fields are type- and size-validated when present (compatible with full records,
+// merge updates, and minimal soft-delete tombstones).
+// Access: read (get/list, compatible with delta queries where('cloudUpdatedAtMs', '>', ms)),
+//         create, update by verified firm members only; hard delete DENIED (use isDeleted: true).
+//
+// ===============================================================
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // ===============================================================
+    // Helper Functions
+    // ===============================================================
+
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isAuthenticated() && request.auth.uid == userId;
+    }
+
+    function isValidFirmId(firmId) {
+      return firmId is string &&
+             firmId.size() >= 1 &&
+             firmId.size() <= 100 &&
+             firmId.matches('^[A-Za-z0-9._-]+$');
+    }
+
+    function isValidDocId(docId) {
+      return docId is string &&
+             docId.size() >= 1 &&
+             docId.size() <= 150;
+    }
+
+    function isValidSha256Hex(val) {
+      return val is string &&
+             val.size() == 64 &&
+             val.matches('^[0-9a-fA-F]{64}$');
+    }
+
+    function isValidEpochMs(val) {
+      return val is number &&
+             val > 0 &&
+             val < 4102444800000;
+    }
+
+    function isValidTimestampOrDateString(val) {
+      return (val is timestamp) ||
+             (val is string &&
+              val.size() >= 10 &&
+              val.size() <= 40 &&
+              val.matches('^\\d{4}-\\d{2}-\\d{2}([T ]\\d{2}:\\d{2}(:\\d{2})?.*)?$'));
+    }
+
+    function hasOnlyAllowedFields(data, allowedFields) {
+      return data.keys().hasOnly(allowedFields);
+    }
+
+    function hasRequiredFields(data, requiredFields) {
+      return data.keys().hasAll(requiredFields);
+    }
+
+    function areImmutableFieldsUnchanged(fields) {
+      return !request.resource.data.diff(resource.data).affectedKeys().hasAny(fields);
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalNumberInRange(data, field, minVal, maxVal) {
+      return !(field in data) ||
+             (data[field] is number && data[field] >= minVal && data[field] <= maxVal);
+    }
+
+    function isOptionalBool(data, field) {
+      return !(field in data) || data[field] is bool;
+    }
+
+    function isOptionalEnum(data, field, allowedValues) {
+      return !(field in data) || data[field] in allowedValues;
+    }
+
+    function isOptionalList(data, field, maxSize) {
+      return !(field in data) ||
+             (data[field] is list && data[field].size() <= maxSize);
+    }
+
+    function isOptionalMap(data, field, maxSize) {
+      return !(field in data) ||
+             (data[field] is map && data[field].size() <= maxSize);
+    }
+
+    function isOptionalTimestampOrString(data, field, maxLen) {
+      return !(field in data) ||
+             (data[field] is timestamp) ||
+             (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isOptionalFirmLink(data, field) {
+      return !(field in data) ||
+             (data[field] is number) ||
+             (data[field] is string && data[field].size() <= 100);
+    }
+
+    // Document path helpers
+    function firmPath(firmId) {
+      return /databases/$(database)/documents/firms/$(firmId);
+    }
+
+    function memberPath(firmId, uid) {
+      return /databases/$(database)/documents/firms/$(firmId)/members/$(uid);
+    }
+
+    function authSecretPath(firmId) {
+      return /databases/$(database)/documents/firms/$(firmId)/secrets/auth;
+    }
+
+    // Only call after isAuthenticated() && isValidFirmId(firmId) so short-circuit
+    // prevents null-dereferencing request.auth.uid.
+    function hasMemberRole(firmId, allowedRoles) {
+      return exists(firmPath(firmId)) &&
+             exists(memberPath(firmId, request.auth.uid)) &&
+             get(memberPath(firmId, request.auth.uid)).data.uid == request.auth.uid &&
+             get(memberPath(firmId, request.auth.uid)).data.role in allowedRoles;
+    }
+
+    function isFirmMember(firmId) {
+      return isAuthenticated() &&
+             isValidFirmId(firmId) &&
+             hasMemberRole(firmId, ['Owner', 'Staff']);
+    }
+
+    function isFirmOwner(firmId) {
+      return isAuthenticated() &&
+             isValidFirmId(firmId) &&
+             hasMemberRole(firmId, ['Owner']);
+    }
+
+    // Only call after existsAfter(authSecretPath(firmId)) is verified.
+    function matchesRolePin(firmId, role, joinPinHash) {
+      let secret = getAfter(authSecretPath(firmId)).data;
+      return (role == 'Owner' && joinPinHash == secret.ownerPinHash) ||
+             (role == 'Staff' && (
+               joinPinHash == secret.ownerPinHash ||
+               ('staffPinHash' in secret &&
+                secret.staffPinHash is string &&
+                joinPinHash == secret.staffPinHash)
+             ));
+    }
+
+    // ===============================================================
+    // Domain Validators (Called in BOTH create and update)
+    // ===============================================================
+
+    function isValidFirm(data, firmId) {
+      return hasOnlyAllowedFields(data, ['firmId', 'firmName', 'ownerUid', 'syncVersion', 'createdAt', 'updatedAt']) &&
+             hasRequiredFields(data, ['firmId', 'firmName', 'syncVersion', 'createdAt', 'updatedAt']) &&
+             data.firmId is string &&
+             data.firmId == firmId &&
+             data.firmName is string &&
+             data.firmName.size() >= 1 &&
+             data.firmName.size() <= 120 &&
+             (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128)) &&
+             data.syncVersion is number &&
+             data.syncVersion >= 0 &&
+             data.syncVersion <= 1000000000000 &&
+             isValidTimestampOrDateString(data.createdAt) &&
+             isValidTimestampOrDateString(data.updatedAt);
+    }
+
+    function isValidAuthSecretCreate(data) {
+      return hasOnlyAllowedFields(data, ['ownerPinHash', 'staffPinHash', 'ownerUid', 'updatedAtMs']) &&
+             hasRequiredFields(data, ['ownerPinHash', 'ownerUid', 'updatedAtMs']) &&
+             isValidSha256Hex(data.ownerPinHash) &&
+             (!('staffPinHash' in data) || isValidSha256Hex(data.staffPinHash)) &&
+             data.ownerUid is string &&
+             data.ownerUid.size() >= 1 &&
+             data.ownerUid.size() <= 128 &&
+             isValidEpochMs(data.updatedAtMs);
+    }
+
+    function isValidAuthSecretUpdate(data) {
+      return hasOnlyAllowedFields(data, ['ownerPinHash', 'staffPinHash', 'ownerUid', 'updatedAtMs', 'currentPinHash']) &&
+             hasRequiredFields(data, ['ownerPinHash', 'updatedAtMs', 'currentPinHash']) &&
+             isValidSha256Hex(data.ownerPinHash) &&
+             isValidSha256Hex(data.currentPinHash) &&
+             (!('staffPinHash' in data) || isValidSha256Hex(data.staffPinHash)) &&
+             (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128)) &&
+             isValidEpochMs(data.updatedAtMs);
+    }
+
+    function isValidMember(data, uid) {
+      return hasOnlyAllowedFields(data, ['uid', 'deviceId', 'role', 'joinPinHash', 'joinedAtMs']) &&
+             hasRequiredFields(data, ['uid', 'deviceId', 'role', 'joinPinHash', 'joinedAtMs']) &&
+             data.uid is string &&
+             data.uid == uid &&
+             data.deviceId is string &&
+             data.deviceId.size() >= 1 &&
+             data.deviceId.size() <= 100 &&
+             data.role in ['Owner', 'Staff'] &&
+             isValidSha256Hex(data.joinPinHash) &&
+             isValidEpochMs(data.joinedAtMs);
+    }
+
+    function isValidSyncEnvelope(data, docId) {
+      return isValidDocId(docId) &&
+             data.keys().size() <= 100 &&
+             hasRequiredFields(data, ['cloudUpdatedAtMs', 'updatedByDevice']) &&
+             isValidEpochMs(data.cloudUpdatedAtMs) &&
+             data.updatedByDevice is string &&
+             data.updatedByDevice.size() >= 1 &&
+             data.updatedByDevice.size() <= 120 &&
+             isOptionalBool(data, 'isDeleted') &&
+             (!('id' in data) || data.id is number) &&
+             (!('createdAt' in data) || isValidTimestampOrDateString(data.createdAt)) &&
+             (!('updatedAt' in data) || isValidTimestampOrDateString(data.updatedAt));
+    }
+
+    function isValidPartyRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'name', 300) &&
+             isOptionalString(data, 'accountCode', 80) &&
+             isOptionalString(data, 'phone', 40) &&
+             isOptionalString(data, 'email', 150) &&
+             isOptionalString(data, 'address', 500) &&
+             isOptionalString(data, 'gstin', 30) &&
+             isOptionalEnum(data, 'partyType', ['CUSTOMER', 'SUPPLIER']) &&
+             isOptionalNumberInRange(data, 'openingBalance', -100000000000, 100000000000) &&
+             isOptionalNumberInRange(data, 'currentBalance', -100000000000, 100000000000) &&
+             isOptionalFirmLink(data, 'firmId') &&
+             isOptionalString(data, 'firmName', 150) &&
+             isOptionalMap(data, 'reminderRule', 10) &&
+             isOptionalTimestampOrString(data, 'lastReminderSentAt', 60);
+    }
+
+    function isValidTransactionRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'voucherNumber', 100) &&
+             isOptionalEnum(data, 'type', ['SALE', 'PURCHASE', 'PAYMENT_IN', 'PAYMENT_OUT', 'EXPENSE', 'ESTIMATE', 'CREDIT_NOTE', 'DEBIT_NOTE', 'CONTRA']) &&
+             (!('partyId' in data) || data.partyId is number) &&
+             isOptionalString(data, 'partyName', 300) &&
+             isOptionalTimestampOrString(data, 'date', 50) &&
+             isOptionalNumberInRange(data, 'amount', 0, 100000000000) &&
+             isOptionalNumberInRange(data, 'paidAmount', 0, 100000000000) &&
+             isOptionalNumberInRange(data, 'balanceDue', -100000000000, 100000000000) &&
+             isOptionalEnum(data, 'paymentStatus', ['PAID', 'UNPAID', 'PARTIAL']) &&
+             isOptionalEnum(data, 'paymentMode', ['CASH', 'UPI', 'BANK', 'CHEQUE', 'SPLIT']) &&
+             isOptionalMap(data, 'splitPayment', 15) &&
+             isOptionalList(data, 'items', 500) &&
+             isOptionalString(data, 'description', 2000) &&
+             isOptionalMap(data, 'cashDenominations', 20) &&
+             isOptionalFirmLink(data, 'firmId') &&
+             isOptionalString(data, 'firmName', 150) &&
+             (!('bankAccountId' in data) || data.bankAccountId is number) &&
+             isOptionalString(data, 'bankAccountName', 150) &&
+             isOptionalEnum(data, 'contraType', ['CASH_TO_BANK', 'BANK_TO_CASH', 'BANK_TO_BANK']) &&
+             (!('fromBankAccountId' in data) || data.fromBankAccountId is number) &&
+             isOptionalString(data, 'fromBankAccountName', 150) &&
+             (!('toBankAccountId' in data) || data.toBankAccountId is number) &&
+             isOptionalString(data, 'toBankAccountName', 150) &&
+             isOptionalString(data, 'originalVoucherNumber', 100) &&
+             isOptionalString(data, 'returnReason', 500) &&
+             isOptionalList(data, 'attachments', 20) &&
+             (!('importBatchId' in data) || data.importBatchId is number);
+    }
+
+    function isValidItemRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'name', 300) &&
+             isOptionalString(data, 'code', 100) &&
+             isOptionalString(data, 'barcode', 100) &&
+             isOptionalString(data, 'hsnCode', 40) &&
+             isOptionalString(data, 'category', 100) &&
+             isOptionalString(data, 'brand', 100) &&
+             isOptionalString(data, 'size', 60) &&
+             isOptionalString(data, 'color', 60) &&
+             isOptionalList(data, 'colors', 50) &&
+             isOptionalList(data, 'images', 20) &&
+             isOptionalNumberInRange(data, 'salePrice', 0, 1000000000) &&
+             isOptionalNumberInRange(data, 'purchasePrice', 0, 1000000000) &&
+             isOptionalNumberInRange(data, 'taxRate', 0, 100) &&
+             isOptionalString(data, 'unit', 40) &&
+             isOptionalNumberInRange(data, 'stockQuantity', -1000000000, 1000000000) &&
+             isOptionalNumberInRange(data, 'minStockAlert', 0, 1000000000);
+    }
+
+    function isValidBankAccountRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'accountName', 150) &&
+             isOptionalString(data, 'bankName', 150) &&
+             isOptionalString(data, 'accountNumber', 60) &&
+             isOptionalString(data, 'ifscCode', 30) &&
+             isOptionalString(data, 'upiId', 120) &&
+             isOptionalBool(data, 'isDefault') &&
+             isOptionalNumberInRange(data, 'openingBalance', -100000000000, 100000000000) &&
+             isOptionalNumberInRange(data, 'currentBalance', -100000000000, 100000000000) &&
+             isOptionalFirmLink(data, 'firmId') &&
+             isOptionalString(data, 'firmName', 150);
+    }
+
+    function isValidSubFirmRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'name', 150) &&
+             isOptionalString(data, 'code', 60) &&
+             isOptionalBool(data, 'isDefault') &&
+             isOptionalString(data, 'phone', 40) &&
+             isOptionalString(data, 'address', 500) &&
+             isOptionalString(data, 'gstin', 30) &&
+             isOptionalFirmLink(data, 'firmId') &&
+             isOptionalString(data, 'upiId', 120) &&
+             (!('bankAccountId' in data) || data.bankAccountId is number);
+    }
+
+    function isValidCoWorkerRecord(data, docId) {
+      return isValidSyncEnvelope(data, docId) &&
+             isOptionalString(data, 'name', 120) &&
+             isOptionalString(data, 'phone', 40) &&
+             isOptionalString(data, 'email', 150) &&
+             isOptionalEnum(data, 'role', ['Owner', 'Secondary Admin', 'Salesman', 'Biller', 'Other', 'Staff']) &&
+             isOptionalString(data, 'pin', 128) &&
+             isOptionalEnum(data, 'status', ['ACTIVE', 'INVITED', 'INACTIVE']) &&
+             isOptionalList(data, 'permissions', 50) &&
+             isOptionalTimestampOrString(data, 'invitedAt', 60) &&
+             isOptionalTimestampOrString(data, 'lastActiveAt', 60);
+    }
+
+    // Preserve createdAt on non-deleted transaction updates (and never alter it if provided).
+    function isTransactionCreatedAtPreserved() {
+      return !('createdAt' in resource.data) ||
+             (
+               ('createdAt' in request.resource.data && request.resource.data.createdAt == resource.data.createdAt) ||
+               (!('createdAt' in request.resource.data) && request.resource.data.get('isDeleted', false) == true)
+             );
+    }
+
+    // ===============================================================
+    // Firm Root Document
+    // ===============================================================
+    match /firms/{firmId} {
+      allow get: if isFirmMember(firmId);
+      allow list: if false;
+
+      allow create: if isAuthenticated() &&
+                       isValidFirmId(firmId) &&
+                       !exists(firmPath(firmId)) &&
+                       isValidFirm(request.resource.data, firmId) &&
+                       ('ownerUid' in request.resource.data) &&
+                       request.resource.data.ownerUid == request.auth.uid;
+
+      allow update: if isFirmMember(firmId) &&
+                       isValidFirm(request.resource.data, firmId) &&
+                       areImmutableFieldsUnchanged(['firmId', 'ownerUid', 'createdAt']) &&
+                       request.resource.data.syncVersion >= resource.data.syncVersion;
+
+      allow delete: if false;
+
+      // ===============================================================
+      // Private PIN Verification Document (NEVER client-readable)
+      // ===============================================================
+      match /secrets/auth {
+        allow read: if false;
+
+        // Supports both sequential creation and single writeBatch creation.
+        // Requires the caller to be the firm's ownerUid so existing or admin-seeded
+        // firms cannot be hijacked.
+        allow create: if isAuthenticated() &&
+                         isValidFirmId(firmId) &&
+                         !exists(authSecretPath(firmId)) &&
+                         existsAfter(firmPath(firmId)) &&
+                         ('ownerUid' in getAfter(firmPath(firmId)).data) &&
+                         getAfter(firmPath(firmId)).data.ownerUid == request.auth.uid &&
+                         isValidAuthSecretCreate(request.resource.data) &&
+                         request.resource.data.ownerUid == request.auth.uid;
+
+        // Only an authenticated Owner member who supplies the current ownerPinHash
+        // may rotate ownerPinHash or staffPinHash.
+        allow update: if isFirmOwner(firmId) &&
+                         isValidAuthSecretUpdate(request.resource.data) &&
+                         areImmutableFieldsUnchanged(['ownerUid']) &&
+                         request.resource.data.currentPinHash == resource.data.ownerPinHash &&
+                         request.resource.data.updatedAtMs >= resource.data.updatedAtMs;
+
+        allow delete: if false;
+      }
+
+      // ===============================================================
+      // Firm Membership Documents (One doc per Anonymous Auth UID)
+      // ===============================================================
+      match /members/{uid} {
+        // Own doc only (allows snap.exists() check without exposing joinPinHash to others)
+        allow get: if isOwner(uid) && isValidFirmId(firmId);
+        allow list: if false;
+
+        // Join requires Firm ID + valid role-matched SHA-256 PIN hash verified against secrets/auth.
+        // Uses existsAfter/getAfter so firm creation + secret creation + owner join can run in one batch.
+        allow create: if isOwner(uid) &&
+                         isValidFirmId(firmId) &&
+                         existsAfter(firmPath(firmId)) &&
+                         existsAfter(authSecretPath(firmId)) &&
+                         isValidMember(request.resource.data, uid) &&
+                         matchesRolePin(firmId, request.resource.data.role, request.resource.data.joinPinHash);
+
+        // Member can update deviceId only; identity, role, PIN hash, and join time are immutable.
+        allow update: if isOwner(uid) &&
+                         isValidFirmId(firmId) &&
+                         isValidMember(request.resource.data, uid) &&
+                         areImmutableFieldsUnchanged(['uid', 'role', 'joinPinHash', 'joinedAtMs']);
+
+        allow delete: if false;
+      }
+
+      // ===============================================================
+      // Synced Accounting Subcollections (Soft-Delete Only)
+      // ===============================================================
+      match /parties/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidPartyRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) && isValidPartyRecord(request.resource.data, docId);
+        allow delete: if false;
+      }
+
+      match /transactions/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidTransactionRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) &&
+                         isValidTransactionRecord(request.resource.data, docId) &&
+                         isTransactionCreatedAtPreserved();
+        // Hard delete denied: enforce append-only / soft-delete tombstones (isDeleted: true).
+        allow delete: if false;
+      }
+
+      match /items/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidItemRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) && isValidItemRecord(request.resource.data, docId);
+        allow delete: if false;
+      }
+
+      match /bankAccounts/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidBankAccountRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) && isValidBankAccountRecord(request.resource.data, docId);
+        allow delete: if false;
+      }
+
+      match /subFirms/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidSubFirmRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) && isValidSubFirmRecord(request.resource.data, docId);
+        allow delete: if false;
+      }
+
+      match /coWorkers/{docId} {
+        allow read: if isFirmMember(firmId);
+        allow create: if isFirmMember(firmId) && isValidCoWorkerRecord(request.resource.data, docId);
+        allow update: if isFirmMember(firmId) && isValidCoWorkerRecord(request.resource.data, docId);
+        allow delete: if false;
+      }
+    }
+
+    // ===============================================================
+    // Default Catch-All Deny
+    // ===============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}
