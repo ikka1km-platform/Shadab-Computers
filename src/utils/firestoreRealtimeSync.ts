@@ -419,13 +419,24 @@ async function applyRemoteChange(table: SyncTableName, docId: string, rawData: R
     }
     if (!existing && table === 'transactions' && data.voucherNumber && !isDeleted) {
       const vNorm = normalizeText(data.voucherNumber);
+      const baseVNorm = vNorm.replace(/-[a-z0-9]{4}$/i, '');
       const pNorm = normalizeText(data.partyName);
       existing = await dexieTable
-        .filter(
-          (t: any) =>
-            normalizeText(t.voucherNumber) === vNorm &&
-            (!pNorm || normalizeText(t.partyName) === pNorm)
-        )
+        .filter((t: any) => {
+          const tv = normalizeText(t.voucherNumber);
+          const sameParty = !pNorm || normalizeText(t.partyName) === pNorm;
+          if (!sameParty) return false;
+          if (tv === vNorm) return true;
+          // Match retry-suffixed copy (e.g. REC-8161-6BTQ <-> REC-8161) only when one is the exact base of the other
+          const tBase = tv.replace(/-[a-z0-9]{4}$/i, '');
+          const isBaseAndSuffix = (vNorm !== baseVNorm && tv === baseVNorm) || (tv !== tBase && vNorm === tBase);
+          return (
+            isBaseAndSuffix &&
+            t.date === data.date &&
+            Number(t.amount || 0) === Number(data.amount || 0) &&
+            t.type === data.type
+          );
+        })
         .first();
     }
 

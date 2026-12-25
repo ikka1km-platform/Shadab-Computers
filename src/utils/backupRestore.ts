@@ -1,6 +1,6 @@
 import { db, updateBankAccountBalances, updatePartyBalance } from '../db/db';
 import { Party, Transaction, Item, BusinessProfile, Firm, BankAccount, CoWorker } from '../types';
-import { setFirestoreOutboundSuppressed } from './firestoreRealtimeSync';
+import { setFirestoreOutboundSuppressed, markAllFirestoreCursorsNow } from './firestoreRealtimeSync';
 
 export interface BackupData {
   appName: string;
@@ -241,6 +241,10 @@ export async function restoreFromBackup(
     if (p.id) await updatePartyBalance(p.id);
   }
   await updateBankAccountBalances();
+  const restoredFirmId = parsed.businessProfile?.[0]?.firmId;
+  if (restoredFirmId) {
+    markAllFirestoreCursorsNow(restoredFirmId, Date.now());
+  }
   } finally {
     setFirestoreOutboundSuppressed(false);
   }
