@@ -274,7 +274,8 @@ export const buildTestSlipEscPos = (
   builder.center('Super Fast - Offline Billing');
   builder.center('Receipts, Bills & Daybook');
   builder.divider('=');
-  builder.feedAndCut(3, true);
+  const is58mm = paperWidth === '58mm';
+  builder.feedAndCut(is58mm ? 1 : 2, !is58mm);
 
   return builder.build();
 };

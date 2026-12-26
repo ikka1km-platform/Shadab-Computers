@@ -71,13 +71,26 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
       let resWorkerId: any = undefined;
       let resWorkerName: string | undefined = undefined;
 
-      // 1. PRIMARY: Permanent real-time Firebase Firestore database (<1s sync, never resets)
+      // 1. PRIMARY: Permanent real-time Firebase Firestore database (try Owner PIN first, then Staff PIN)
       try {
-        vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Owner');
+        try {
+          vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Owner');
+          resRole = 'Owner';
+        } catch (ownerErr: any) {
+          const msg = String(ownerErr?.code || ownerErr?.message || '');
+          if (/permission-denied|PERMISSION_DENIED/i.test(msg)) {
+            vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Staff');
+            resRole = 'Staff';
+          } else {
+            throw ownerErr;
+          }
+        }
         if (vault) {
           resFirmName = vault.firmName || resFirmName;
-          // Best-effort Render auth in background so legacy fallback token stays valid
-          authenticateFirmOnCloud(cleanFirmId, cloudPin.trim()).catch(() => {});
+          // Best-effort Render auth in background only for Owner compatibility
+          if (resRole === 'Owner') {
+            authenticateFirmOnCloud(cleanFirmId, cloudPin.trim()).catch(() => {});
+          }
         }
       } catch (fsErr: any) {
         console.warn('[JoinFirm] Firestore primary join fallback to Render:', fsErr?.message || fsErr);
@@ -106,8 +119,8 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
       const userSession = {
         type: resRole === 'Owner' ? 'OWNER' : 'COWORKER',
         id: resWorkerId,
-        name: resWorkerName || (resRole === 'Owner' ? `${resFirmName} (Admin)` : 'Staff'),
-        role: resRole,
+        name: resWorkerName || (resRole === 'Owner' ? `${resFirmName} (Admin)` : 'Staff / Agent'),
+        role: resRole === 'Owner' ? 'Owner' : 'Salesman',
       };
       await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true, userSession });
     } catch (err: any) {

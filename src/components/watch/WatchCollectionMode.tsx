@@ -41,12 +41,14 @@ import {
   PairedDevice 
 } from '../../utils/nativeBluetoothPrinter';
 import { isCashAccount } from '../../db/db';
-import { 
-  authenticateFirmOnCloud, 
-  downloadCloudVault, 
+import {
   hydrateDexieWithCloudVault,
-  getCloudServerUrl
 } from '../../utils/cloudSync';
+import {
+  downloadVaultFromFirestore,
+  startFirestoreRealtimeSync,
+} from '../../utils/firestoreRealtimeSync';
+import { getDefaultPrinter } from '../../utils/printerStorage';
 
 interface WatchCollectionModeProps {
   parties: Party[];
@@ -121,44 +123,66 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
 
   const [isWatchSyncing, setIsWatchSyncing] = useState<boolean>(false);
 
+  // Persistent print failure alert (never disappears before user sees it)
+  const [lastPrintError, setLastPrintError] = useState<{
+    message: string;
+    tx: Transaction;
+    party: Party;
+  } | null>(null);
+
+  const pickBestPrinter = (devices: PairedDevice[], savedWatchMac?: string): string => {
+    if (!devices || devices.length === 0) return '';
+    if (savedWatchMac && devices.some((d) => d.address === savedWatchMac)) {
+      return savedWatchMac;
+    }
+    const defaultMgr = getDefaultPrinter();
+    if (defaultMgr?.address && devices.some((d) => d.address === defaultMgr.address)) {
+      return defaultMgr.address;
+    }
+    const printerRegex = /(printer|pos|mpt|mtp|rpp|pt-|bt-|thermal|58|80|inner|esc)/i;
+    const likelyPrinter = devices.find((d) => printerRegex.test(d.name || ''));
+    if (likelyPrinter) return likelyPrinter.address;
+    return devices.length === 1 ? devices[0].address : '';
+  };
+
   const handleWatchCloudSync = async () => {
     setIsWatchSyncing(true);
-    showToast('Connecting to Cloud...');
+    showToast('Connecting to Live Cloud...');
     try {
       const firmIdToUse = profile?.firmId || 'FIRM_MUI8HFY6_47UPAJ';
       const pinToUse = profile?.securityPin || '1234';
-      const res = await authenticateFirmOnCloud(firmIdToUse, pinToUse);
-      let vault = res.vault;
-      if (!vault) {
-        vault = await downloadCloudVault(firmIdToUse);
-      }
-      if (!vault) {
-        throw new Error('Could not download cloud vault.');
-      }
-      vault.firmId = vault.firmId || res.firmId || firmIdToUse;
 
-      showToast(`Hydrating ${vault.parties?.length || 0} parties...`);
+      // If watch already has accounts, reconnect Firestore delta live sync (NEVER overwrite from wiped Render!)
+      if (parties.length > 0) {
+        const ok = await startFirestoreRealtimeSync(firmIdToUse, pinToUse, 'Owner');
+        if (ok) {
+          showToast('✓ Live Cloud Sync Active (<1s)');
+          return;
+        }
+        throw new Error('Could not connect to Firestore live sync');
+      }
+
+      // First-time empty watch: pull clean vault permanently from Firestore
+      const vault = await downloadVaultFromFirestore(firmIdToUse, pinToUse, 'Owner');
+      if (!vault) {
+        throw new Error('Firm not found in Firestore cloud.');
+      }
+      vault.firmId = vault.firmId || firmIdToUse;
+      showToast(`Loading ${vault.parties?.length || 0} parties...`);
       await hydrateDexieWithCloudVault(vault, {
         clearExisting: true,
         forceReload: false,
         userSession: {
-          type: res.role === 'Owner' ? 'OWNER' : 'COWORKER',
-          id: res.workerId,
-          name: res.workerName || 'Owner (Admin)',
-          role: res.role || 'Owner',
+          type: 'OWNER',
+          name: 'Owner (Admin)',
+          role: 'Owner',
         },
       });
-      showToast(`Loaded ${vault.parties?.length || 0} parties on wrist!`);
+      await startFirestoreRealtimeSync(firmIdToUse, pinToUse, 'Owner');
+      showToast(`✓ Loaded ${vault.parties?.length || 0} parties on wrist!`);
     } catch (err: any) {
       console.error('Watch sync error:', err);
-      if (onManualSync) {
-        try {
-          await onManualSync();
-          showToast('Synced with phone cloud');
-          return;
-        } catch (_) {}
-      }
-      showToast(`Sync: ${err.message || 'Check connection'}`);
+      showToast(`Sync: ${err.message || 'Check internet'}`);
     } finally {
       setIsWatchSyncing(false);
     }
@@ -186,15 +210,16 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
       setIsBluetoothEnabled(true);
       if (res?.devices) {
         setPairedPrinters(res.devices);
-        const savedMac = localStorage.getItem('vyapar_watch_default_printer_mac');
-        if (savedMac && res.devices.some((d) => d.address === savedMac)) {
-          setSelectedPrinterAddress(savedMac);
-        } else if (res.devices.length > 0) {
-          setSelectedPrinterAddress(res.devices[0].address);
-          localStorage.setItem('vyapar_watch_default_printer_mac', res.devices[0].address);
+        const savedMac = localStorage.getItem('vyapar_watch_default_printer_mac') || '';
+        const picked = pickBestPrinter(res.devices, savedMac);
+        if (picked) {
+          setSelectedPrinterAddress(picked);
+          localStorage.setItem('vyapar_watch_default_printer_mac', picked);
+        } else if (res.devices.length > 0 && !savedMac) {
+          setPrinterStatusMsg('Multiple Bluetooth devices found. Tap your thermal printer below to select it.');
         }
         if (showFeedback) {
-          showToast(`Found ${res.devices.length} paired printer(s)`);
+          showToast(`Found ${res.devices.length} paired device(s)`);
         }
       }
     } catch (err: any) {
@@ -393,7 +418,7 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
     const nonCashBanks = bankAccounts.filter((b) => !isCashAccount(b));
     const targetBank = nonCashBanks.find((b) => b.firmId === selectedFirm?.id) || nonCashBanks[0] || bankAccounts[0];
 
-    const voucherNum = `REC-${Math.floor(1000 + Math.random() * 9000)}`;
+    const voucherNum = `REC-${Date.now().toString(36).toUpperCase().slice(-3)}${Math.floor(100 + Math.random() * 900)}`;
 
     let splitData = undefined;
     if (paymentMode === 'SPLIT') {
@@ -428,20 +453,29 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
 
     try {
       const saved = await onSaveTx(txPayload, false);
+      const finalTx = (saved || txPayload) as Transaction;
+      // Show real updated remaining balance on the printed receipt slip
+      const updatedPartyForSlip: Party = {
+        ...activeParty,
+        currentBalance: activeParty.currentBalance - amt,
+      };
 
       // Execute Direct Bluetooth ESC/POS Print
       if (shouldPrint) {
         if (!isNativeAndroidApp()) {
           showToast('Direct print requires Android Watch APK');
         } else {
-          let printerAddress = selectedPrinterAddress || (pairedPrinters[0]?.address);
+          let printerAddress = selectedPrinterAddress;
           if (!printerAddress) {
             try {
               const res = await NativeBluetoothPrinter.listPairedDevices();
               if (res?.devices && res.devices.length > 0) {
-                printerAddress = res.devices[0].address;
-                setSelectedPrinterAddress(printerAddress);
-                localStorage.setItem('vyapar_watch_default_printer_mac', printerAddress);
+                setPairedPrinters(res.devices);
+                printerAddress = pickBestPrinter(res.devices, localStorage.getItem('vyapar_watch_default_printer_mac') || '');
+                if (printerAddress) {
+                  setSelectedPrinterAddress(printerAddress);
+                  localStorage.setItem('vyapar_watch_default_printer_mac', printerAddress);
+                }
               }
             } catch (_) {}
           }
@@ -450,24 +484,36 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
             showToast('🖨️ Printing slip...');
             try {
               const slipBytes = buildTransactionEscPos(
-                saved || (txPayload as Transaction),
-                activeParty,
+                finalTx,
+                updatedPartyForSlip,
                 profile,
                 '58mm'
               );
               const base64Data = uint8ArrayToBase64(slipBytes);
-              await NativeBluetoothPrinter.printRaw({
+              const printRes = await NativeBluetoothPrinter.printRaw({
                 address: printerAddress,
                 data: base64Data,
               });
+              if (!printRes?.success) {
+                throw new Error(printRes?.message || 'Printer rejected print job');
+              }
+              setLastPrintError(null);
               showToast(`✓ Slip #${voucherNum} Printed!`);
             } catch (printErr: any) {
               console.warn('Watch print error:', printErr);
-              showToast(`Saved! (Print: ${printErr.message || 'Check BT'})`);
+              setLastPrintError({
+                message: printErr?.message || 'Check Bluetooth printer power & pairing',
+                tx: finalTx,
+                party: updatedPartyForSlip,
+              });
             }
           } else {
-            showToast('Saved! (No Bluetooth Printer Paired)');
-            setTimeout(() => setIsPrinterModalOpen(true), 1200);
+            setLastPrintError({
+              message: 'No thermal printer selected. Pick your printer in Bluetooth settings.',
+              tx: finalTx,
+              party: updatedPartyForSlip,
+            });
+            setIsPrinterModalOpen(true);
           }
         }
       } else {
@@ -518,6 +564,63 @@ export const WatchCollectionMode: React.FC<WatchCollectionModeProps> = ({
       {toastMsg && (
         <div className="fixed top-2 left-1/2 -translate-x-1/2 z-50 bg-emerald-500 text-slate-950 font-black px-4 py-2 rounded-full shadow-2xl text-xs tracking-tight animate-in fade-in zoom-in duration-150 border border-emerald-300">
           {toastMsg}
+        </div>
+      )}
+
+      {/* Persistent Print Failure Banner with 1-Tap Retry */}
+      {lastPrintError && (
+        <div className="mx-2 mt-2 p-2.5 bg-rose-950/90 border border-rose-500/70 rounded-xl text-[11px] text-rose-100 space-y-2 z-30">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-1.5 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0 mt-0.5" />
+              <div className="min-w-0">
+                <div className="font-black text-rose-200">Payment saved, print failed</div>
+                <div className="text-[10px] text-rose-200/90 break-words">{lastPrintError.message}</div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLastPrintError(null)}
+              className="p-0.5 text-rose-300 hover:text-white shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              onClick={async () => {
+                const addr = selectedPrinterAddress;
+                if (!addr) {
+                  setIsPrinterModalOpen(true);
+                  return;
+                }
+                showToast('Retrying print...');
+                try {
+                  const bytes = buildTransactionEscPos(lastPrintError.tx, lastPrintError.party, profile, '58mm');
+                  const res = await NativeBluetoothPrinter.printRaw({
+                    address: addr,
+                    data: uint8ArrayToBase64(bytes),
+                  });
+                  if (!res?.success) throw new Error(res?.message || 'Print failed');
+                  setLastPrintError(null);
+                  showToast('✓ Slip Printed!');
+                } catch (err: any) {
+                  setLastPrintError((prev) => prev ? { ...prev, message: err?.message || 'Check BT printer' } : null);
+                }
+              }}
+              className="flex-1 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white font-black rounded-lg text-[10px]"
+            >
+              Retry Print
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsPrinterModalOpen(true)}
+              className="flex-1 py-1.5 bg-slate-800 hover:bg-slate-700 text-blue-300 border border-slate-700 font-bold rounded-lg text-[10px]"
+            >
+              Select Printer
+            </button>
+          </div>
         </div>
       )}
 

@@ -1,6 +1,16 @@
 import { db, updateBankAccountBalances, updatePartyBalance } from '../db/db';
 import { Party, Transaction, Item, BusinessProfile, Firm, BankAccount, CoWorker } from '../types';
 import { setFirestoreOutboundSuppressed, markAllFirestoreCursorsNow } from './firestoreRealtimeSync';
+import { Capacitor, registerPlugin } from '@capacitor/core';
+
+const NativeShare = registerPlugin<{
+  saveAndShareFile: (opts: {
+    content: string;
+    filename: string;
+    mimeType?: string;
+    title?: string;
+  }) => Promise<{ success: boolean; filename: string; location: string }>;
+}>('NativeShare');
 
 export interface BackupData {
   appName: string;
@@ -68,7 +78,17 @@ export async function generateBackupPayload(): Promise<BackupPayloadResult> {
  * Generates and triggers browser download of the full JSON offline backup.
  */
 export async function exportFullBackup(): Promise<string> {
-  const { blob, filename } = await generateBackupPayload();
+  const { blob, jsonString, filename } = await generateBackupPayload();
+
+  if (Capacitor.isNativePlatform()) {
+    await NativeShare.saveAndShareFile({
+      content: jsonString,
+      filename,
+      mimeType: 'application/json',
+      title: 'Save / Share Vyapar Backup',
+    });
+    return `Downloads/Vyapar/${filename}`;
+  }
 
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
@@ -91,7 +111,7 @@ export async function sendBackupToEmail(
   email: string,
   businessName = 'My Business'
 ): Promise<{ method: 'share_api' | 'download_and_mailto'; filename: string }> {
-  const { blob, filename, totalRecordsCount } = await generateBackupPayload();
+  const { blob, jsonString, filename, totalRecordsCount } = await generateBackupPayload();
   const dateFormatted = new Date().toLocaleDateString('en-IN', {
     day: 'numeric',
     month: 'short',
@@ -100,6 +120,16 @@ export async function sendBackupToEmail(
 
   const subject = `Vyapar Backup - ${businessName} (${dateFormatted})`;
   const body = `Hello,\n\nPlease find attached the offline business database backup for ${businessName}.\n\nBackup Details:\n- Date: ${new Date().toLocaleString()}\n- File: ${filename}\n- Total Records: ${totalRecordsCount}\n\nKeep this file safe. You can restore your data at any time inside the app by going to Settings > Backup & Restore.\n\nRegards,\n${businessName}`;
+
+  if (Capacitor.isNativePlatform()) {
+    await NativeShare.saveAndShareFile({
+      content: jsonString,
+      filename,
+      mimeType: 'application/json',
+      title: subject,
+    });
+    return { method: 'share_api', filename };
+  }
 
   // Check if browser supports Web Share API with files (Android / Samsung Tablet / iOS)
   if (typeof navigator !== 'undefined' && 'canShare' in navigator) {

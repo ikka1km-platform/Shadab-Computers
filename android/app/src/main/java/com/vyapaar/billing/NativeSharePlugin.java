@@ -23,6 +23,8 @@ import com.getcapacitor.annotation.CapacitorPlugin;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
+import java.net.URLEncoder;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 
 @CapacitorPlugin(name = "NativeShare")
@@ -227,6 +229,132 @@ public class NativeSharePlugin extends Plugin {
         } catch (Exception e) {
             Log.e(TAG, "Failed to share text", e);
             call.reject("Failed to share text: " + e.getMessage(), e);
+        }
+    }
+
+    @PluginMethod
+    public void openWhatsAppChat(PluginCall call) {
+        String phone = call.getString("phone", "");
+        String text = call.getString("text", "");
+
+        String cleanPhone = phone != null ? phone.replaceAll("[^0-9]", "") : "";
+        if (cleanPhone.length() == 10) {
+            cleanPhone = "91" + cleanPhone;
+        }
+
+        try {
+            String encodedText = text != null ? URLEncoder.encode(text, StandardCharsets.UTF_8.name()) : "";
+            Uri uri;
+            if (cleanPhone.length() >= 10) {
+                uri = Uri.parse("https://wa.me/" + cleanPhone + "?text=" + encodedText);
+            } else {
+                uri = Uri.parse("https://api.whatsapp.com/send?text=" + encodedText);
+            }
+
+            Intent intent = new Intent(Intent.ACTION_VIEW, uri);
+            intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+
+            Context context = getContext();
+            PackageManager pm = context.getPackageManager();
+            if (isPackageInstalled("com.whatsapp", pm)) {
+                intent.setPackage("com.whatsapp");
+            } else if (isPackageInstalled("com.whatsapp.w4b", pm)) {
+                intent.setPackage("com.whatsapp.w4b");
+            }
+
+            getActivity().startActivity(intent);
+
+            JSObject ret = new JSObject();
+            ret.put("success", true);
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to launch WhatsApp chat", e);
+            call.reject("Failed to launch WhatsApp: " + e.getMessage(), e);
+        }
+    }
+
+    @PluginMethod
+    public void saveAndShareFile(PluginCall call) {
+        String content = call.getString("content", "");
+        String filename = call.getString("filename", "Vyapar_Backup.json");
+        String mimeType = call.getString("mimeType", "application/json");
+        String title = call.getString("title", "Save / Share Backup");
+
+        if (content == null || content.isEmpty()) {
+            call.reject("file content is required");
+            return;
+        }
+
+        try {
+            byte[] fileBytes = content.getBytes(StandardCharsets.UTF_8);
+            Context context = getContext();
+            String savedLocation = "Downloads/Vyapar/" + filename;
+
+            // 1. Save a permanent copy in Downloads/Vyapar/
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                    values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
+                    values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Vyapar");
+                    Uri dlUri = context.getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (dlUri != null) {
+                        OutputStream os = context.getContentResolver().openOutputStream(dlUri);
+                        if (os != null) {
+                            os.write(fileBytes);
+                            os.flush();
+                            os.close();
+                        }
+                    }
+                } else {
+                    File dlDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Vyapar");
+                    if (!dlDir.exists()) {
+                        dlDir.mkdirs();
+                    }
+                    File dlFile = new File(dlDir, filename);
+                    FileOutputStream fos = new FileOutputStream(dlFile);
+                    fos.write(fileBytes);
+                    fos.flush();
+                    fos.close();
+                }
+            } catch (Exception dlEx) {
+                Log.w(TAG, "Downloads save warning (continuing to share sheet)", dlEx);
+                savedLocation = "cache/shared_files/" + filename;
+            }
+
+            // 2. Write to cache dir & open native Android Share Sheet (WhatsApp / Gmail / Drive / Files)
+            File shareDir = new File(context.getCacheDir(), "shared_files");
+            if (!shareDir.exists()) {
+                shareDir.mkdirs();
+            }
+            File shareFile = new File(shareDir, filename);
+            FileOutputStream fos = new FileOutputStream(shareFile);
+            fos.write(fileBytes);
+            fos.flush();
+            fos.close();
+
+            String authority = context.getPackageName() + ".fileprovider";
+            Uri contentUri = FileProvider.getUriForFile(context, authority, shareFile);
+
+            Intent shareIntent = new Intent(Intent.ACTION_SEND);
+            shareIntent.setType(mimeType);
+            shareIntent.putExtra(Intent.EXTRA_STREAM, contentUri);
+            shareIntent.putExtra(Intent.EXTRA_SUBJECT, title);
+            shareIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+            Intent chooser = Intent.createChooser(shareIntent, title);
+            chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            grantUriPermissions(context, chooser, contentUri);
+            getActivity().startActivity(chooser);
+
+            JSObject ret = new JSObject();
+            ret.put("success", true);
+            ret.put("filename", filename);
+            ret.put("location", savedLocation);
+            call.resolve(ret);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to save/share backup file", e);
+            call.reject("Failed to export backup: " + e.getMessage(), e);
         }
     }
 

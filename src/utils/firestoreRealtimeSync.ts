@@ -44,6 +44,23 @@ let isApplyingRemote = false;
 let suppressOutbound = false;
 let currentStatus: FirestoreLiveStatus = 'DISCONNECTED';
 
+export function isFirestoreAutoSyncEnabled(): boolean {
+  try {
+    return localStorage.getItem('vyapar_auto_sync_enabled') !== 'false';
+  } catch {
+    return true;
+  }
+}
+
+export function setFirestoreAutoSyncEnabled(enabled: boolean) {
+  try {
+    localStorage.setItem('vyapar_auto_sync_enabled', enabled ? 'true' : 'false');
+  } catch {}
+  if (!enabled) {
+    stopFirestoreRealtimeSync();
+  }
+}
+
 export function setFirestoreOutboundSuppressed(suppressed: boolean) {
   suppressOutbound = suppressed;
 }
@@ -259,6 +276,37 @@ export async function updateFirmPinOnFirestore(
     return { success: true };
   } catch (err: any) {
     return { success: false, error: err?.message || 'Could not update Firestore PIN' };
+  }
+}
+
+/**
+ * Sets or rotates the shared Staff / Collection Agent login PIN in Firestore secrets/auth.
+ * Requires the current Owner device + Owner PIN (verified server-side by firestore.rules).
+ */
+export async function updateStaffPinOnFirestore(
+  firmId: string,
+  ownerPin: string,
+  newStaffPin: string
+): Promise<{ success: boolean; error?: string }> {
+  try {
+    const cleanStaff = newStaffPin.trim();
+    if (!/^\d{4,6}$/.test(cleanStaff)) {
+      return { success: false, error: 'Staff PIN must be 4 to 6 digits.' };
+    }
+    await ensureFirebaseSignedIn();
+    const fdb = getFirebaseDb();
+    const cleanFirmId = firmId.trim();
+    const ownerPinHash = await sha256Hex(`${cleanFirmId}:${ownerPin.trim()}`);
+    const staffPinHash = await sha256Hex(`${cleanFirmId}:${cleanStaff}`);
+    await updateDoc(doc(fdb, 'firms', cleanFirmId, 'secrets', 'auth'), {
+      ownerPinHash,
+      currentPinHash: ownerPinHash,
+      staffPinHash,
+      updatedAtMs: nextMonotonicMs(),
+    });
+    return { success: true };
+  } catch (err: any) {
+    return { success: false, error: err?.message || 'Could not save Staff PIN in Firestore' };
   }
 }
 
@@ -507,6 +555,10 @@ export async function startFirestoreRealtimeSync(
 ): Promise<boolean> {
   const cleanFirmId = firmId.trim();
   if (!cleanFirmId) return false;
+  if (!isFirestoreAutoSyncEnabled()) {
+    stopFirestoreRealtimeSync();
+    return false;
+  }
   if (activeFirmId === cleanFirmId && activeUnsubscribers.length > 0) {
     return true;
   }

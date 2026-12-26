@@ -27,8 +27,12 @@ import QRCode from 'qrcode';
 import { CoWorker, UserRole, BusinessProfile } from '../../types';
 import { CoWorkerModal } from './CoWorkerModal';
 import { UserSession } from '../../utils/userSession';
-import { generateWorkerCloudInvitation } from '../../utils/googleDriveSync';
 import { getCloudServerUrl } from '../../utils/cloudSync';
+import {
+  setFirestoreAutoSyncEnabled,
+  startFirestoreRealtimeSync,
+  updateStaffPinOnFirestore,
+} from '../../utils/firestoreRealtimeSync';
 
 interface CoWorkerSyncProps {
   coWorkers: CoWorker[];
@@ -70,11 +74,50 @@ export const CoWorkerSync: React.FC<CoWorkerSyncProps> = ({
     setTimeout(() => setToastMessage(null), 2500);
   };
 
-  const handleToggleAutoSync = () => {
+  // Shared Firestore Staff / Collection Agent Login PIN (Owner only)
+  const [staffLoginPin, setStaffLoginPin] = useState('');
+  const [isSavingStaffPin, setIsSavingStaffPin] = useState(false);
+
+  const handleToggleAutoSync = async () => {
     const newState = !isAutoSyncEnabled;
     setIsAutoSyncEnabled(newState);
-    localStorage.setItem('vyapar_auto_sync_enabled', newState ? 'true' : 'false');
-    showToast(newState ? '✓ Auto Cloud Sync Enabled (Live Sync Active)' : 'Auto Cloud Sync Paused');
+    setFirestoreAutoSyncEnabled(newState);
+    if (newState && profile?.firmId) {
+      const role: 'Owner' | 'Staff' = activeSession.role === 'Owner' ? 'Owner' : 'Staff';
+      const ok = await startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', role);
+      showToast(ok ? '✓ Auto Cloud Sync Enabled (<1s Live)' : 'Auto Sync enabled (reconnecting...)');
+    } else {
+      showToast('Auto Cloud Sync Paused on this device');
+    }
+  };
+
+  const handleSaveSharedStaffPin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!profile?.firmId) {
+      alert('No Firm ID configured yet.');
+      return;
+    }
+    const clean = staffLoginPin.trim();
+    if (!/^\d{4,6}$/.test(clean)) {
+      alert('Enter a 4 to 6 digit Staff / Agent PIN.');
+      return;
+    }
+    if (clean === (profile.securityPin || '1234')) {
+      alert('Use a different PIN than your Master Owner PIN.');
+      return;
+    }
+    setIsSavingStaffPin(true);
+    try {
+      const res = await updateStaffPinOnFirestore(profile.firmId, profile.securityPin || '1234', clean);
+      if (res.success) {
+        setStaffLoginPin('');
+        showToast(`✓ Staff / Agent PIN updated to "${clean}" in Cloud!`);
+      } else {
+        alert(`Could not save Staff PIN: ${res.error || 'Try again when online'}`);
+      }
+    } finally {
+      setIsSavingStaffPin(false);
+    }
   };
 
   const handleSwitchToOwner = () => {
@@ -93,13 +136,12 @@ export const CoWorkerSync: React.FC<CoWorkerSyncProps> = ({
     return getCloudServerUrl();
   }, []);
 
-  // Build clean staff access link with Firm Cloud Identity (no plaintext PIN in URL)
+  // Build clean staff access link pointing directly to Firm ID join flow (no dead Render invite tokens or plaintext PINs in URLs)
   const getStaffLink = (worker?: CoWorker) => {
-    if (!worker) return appBaseUrl;
     if (profile?.firmId) {
-      return generateWorkerCloudInvitation(profile, worker, appBaseUrl).inviteUrl;
+      return `${appBaseUrl}/?joinFirm=${encodeURIComponent(profile.firmId)}`;
     }
-    return `${appBaseUrl}/?workerId=${worker.id}`;
+    return worker ? `${appBaseUrl}/?workerId=${worker.id}` : appBaseUrl;
   };
 
   // Generate QR Code when QR modal is opened
@@ -273,6 +315,42 @@ export const CoWorkerSync: React.FC<CoWorkerSyncProps> = ({
           </button>
         </div>
       </div>
+
+      {/* 1b. SHARED STAFF / COLLECTION AGENT LOGIN PIN (OWNER ONLY, FIRESTORE VERIFIED) */}
+      {activeSession.role === 'Owner' && profile?.firmId && (
+        <form
+          onSubmit={handleSaveSharedStaffPin}
+          className="bg-amber-50/70 border border-amber-200 p-4 rounded-2xl flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+        >
+          <div className="space-y-0.5">
+            <div className="text-xs font-black text-amber-950 flex items-center gap-1.5">
+              <Lock className="w-3.5 h-3.5 text-amber-700" />
+              <span>Collection Agent / Staff Cloud Login PIN</span>
+            </div>
+            <p className="text-[11px] text-amber-900/80">
+              Give your agent a separate 4–6 digit PIN instead of your Master Owner PIN. Logging in with this PIN on <strong>Join Cloud Firm</strong> automatically hides purchase costs &amp; profits.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <input
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              placeholder="e.g. 5678"
+              value={staffLoginPin}
+              onChange={(e) => setStaffLoginPin(e.target.value.replace(/\D/g, ''))}
+              className="w-28 px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-mono font-bold text-center tracking-widest outline-none focus:ring-2 focus:ring-amber-500"
+            />
+            <button
+              type="submit"
+              disabled={isSavingStaffPin}
+              className="px-3.5 py-2 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white rounded-xl text-xs font-bold cursor-pointer shrink-0"
+            >
+              {isSavingStaffPin ? 'Saving...' : 'Save Staff PIN'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {/* 2. ACTIVE USER SWITCHER BAR (QUICK COUNTER LOGIN & ROLE PREVIEW) */}
       <div className="bg-white p-3.5 rounded-2xl border border-slate-200 shadow-xs flex flex-col md:flex-row md:items-center justify-between gap-3">

@@ -244,8 +244,8 @@ public class BluetoothPrinterPlugin extends Plugin {
                 os.write(bytesToPrint);
                 os.flush();
 
-                // Wait 300ms for printer buffer
-                Thread.sleep(300);
+                // Wait 1200ms so slower 58mm battery thermal printers finish receiving the buffer before closing socket
+                Thread.sleep(1200);
 
                 socket.close();
                 socket = null;
