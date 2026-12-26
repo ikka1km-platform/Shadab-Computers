@@ -35,9 +35,9 @@ import { MobileLoginScreen } from './components/auth/MobileLoginScreen';
 import { NewCompanyModal } from './components/common/NewCompanyModal';
 import { ConflictReviewModal } from './components/common/ConflictReviewModal';
 import { performDailyAutoBackup } from './utils/backupRestore';
-import { syncFirmCloudVault, acceptWorkerCloudInvitation } from './utils/googleDriveSync';
-import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault } from './utils/cloudSync';
-import { startFirestoreRealtimeSync, stopFirestoreRealtimeSync, getFirestoreLiveStatus, downloadVaultFromFirestore } from './utils/firestoreRealtimeSync';
+import { acceptWorkerCloudInvitation } from './utils/googleDriveSync';
+import { hydrateDexieWithCloudVault } from './utils/cloudSync';
+import { startFirestoreRealtimeSync, stopFirestoreRealtimeSync, getFirestoreLiveStatus, downloadVaultFromFirestore, isFirestoreAutoSyncEnabled } from './utils/firestoreRealtimeSync';
 import { useBackNavigation, BackGestureFeedbackOverlay } from './utils/backNavigation';
 import { FloatingActionBar } from './components/common/FloatingActionBar';
 import { DailyDebtorsPdfModal } from './components/importer/DailyDebtorsPdfModal';
@@ -219,27 +219,48 @@ export const App: React.FC = () => {
     setIsSyncingCloud(true);
     setSyncToastMessage('🔄 Syncing live database...');
     try {
+      if (!isFirestoreAutoSyncEnabled()) {
+        setSyncToastMessage('⚠ Auto Sync is paused. Turn it ON in Staff Management to sync.');
+        setTimeout(() => setSyncToastMessage(null), 4000);
+        return;
+      }
       const sessionRole: 'Owner' | 'Staff' = activeSession?.role === 'Owner' || !activeSession ? 'Owner' : 'Staff';
       const fsOk = profile.firmId
         ? await startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', sessionRole)
         : false;
       if (fsOk) {
-        setSyncToastMessage('✓ Live Cloud Sync Active! Real-time (<1s) across devices.');
+        const st = getFirestoreLiveStatus();
+        if (st.status === 'ERROR') {
+          const isQuota = /resource-exhausted|quota|429/i.test(st.detail || '');
+          setSyncToastMessage(
+            isQuota
+              ? '⚠ Cloud daily read limit reached (resets 1:30 PM IST). Local data is safe.'
+              : `⚠ Live Cloud sync error: ${st.detail || 'Check internet'}. Local data is safe.`
+          );
+        } else {
+          setSyncToastMessage('✓ Live Cloud Sync Active! Real-time (<1s) across devices.');
+        }
       } else {
-        await syncFirmCloudVault(profile, handleSaveProfile);
-        setSyncToastMessage('✓ Cloud Synced! Latest bills & parties up to date.');
+        const st = getFirestoreLiveStatus();
+        const isQuota = /resource-exhausted|quota|429/i.test(st.detail || '');
+        setSyncToastMessage(
+          isQuota
+            ? '⚠ Cloud daily read limit reached (resets 1:30 PM IST). Local data is safe.'
+            : `⚠ Live Cloud unavailable (${st.detail || 'check internet'}). Local data is safe.`
+        );
       }
-      setTimeout(() => setSyncToastMessage(null), 3500);
+      setTimeout(() => setSyncToastMessage(null), 4500);
     } catch (e: any) {
       console.error('Manual sync error:', e);
-      setSyncToastMessage(`⚠ Sync: ${e.message || 'Updated'}`);
-      setTimeout(() => setSyncToastMessage(null), 4000);
+      setSyncToastMessage(`⚠ Sync: ${e.message || 'Check internet'}. Local data is safe.`);
+      setTimeout(() => setSyncToastMessage(null), 4500);
     } finally {
       setIsSyncingCloud(false);
     }
   };
 
   // Auto Cloud Sync & Realtime Firestore Live Sync Worker (<1s push/pull across all devices)
+  // NOTE: Never falls back to legacy Render server sync so stale Render snapshots can never disturb accounts or trigger false conflicts.
   useEffect(() => {
     if (!profile?.firmId) {
       stopFirestoreRealtimeSync();
@@ -249,29 +270,33 @@ export const App: React.FC = () => {
     const sessionRole: 'Owner' | 'Staff' = activeSession?.role === 'Owner' || !activeSession ? 'Owner' : 'Staff';
     let cancelled = false;
 
-    void startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', sessionRole).then((ok) => {
-      if (!ok || cancelled) return;
-      if (profile.firmCloudAccount?.cloudConnectionStatus !== 'CONNECTED') {
-        void handleSaveProfile({
-          firmCloudAccount: {
-            ...(profile.firmCloudAccount || {
-              firmId: profile.firmId!,
-              cloudProvider: 'GOOGLE_DRIVE',
-              cloudAccountEmail: `${profile.firmId!.toLowerCase()}@vyapaar-cloud.internal`,
-              cloudSyncCursor: Date.now(),
-              cloudSyncVersion: 1,
-              cloudDeviceId: 'DEV_LOCAL',
-              cloudOwnerDeviceId: 'DEV_LOCAL',
-              activeDevices: [],
-              autoSyncEnabled: true,
-            }),
-            cloudConnectionStatus: 'CONNECTED',
-            cloudLastSyncAt: new Date().toISOString(),
-            errorMessage: undefined,
-          },
-        });
-      }
-    });
+    if (isFirestoreAutoSyncEnabled()) {
+      void startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', sessionRole).then((ok) => {
+        if (!ok || cancelled) return;
+        if (profile.firmCloudAccount?.cloudConnectionStatus !== 'CONNECTED') {
+          void handleSaveProfile({
+            firmCloudAccount: {
+              ...(profile.firmCloudAccount || {
+                firmId: profile.firmId!,
+                cloudProvider: 'GOOGLE_DRIVE',
+                cloudAccountEmail: `${profile.firmId!.toLowerCase()}@vyapaar-cloud.internal`,
+                cloudSyncCursor: Date.now(),
+                cloudSyncVersion: 1,
+                cloudDeviceId: 'DEV_LOCAL',
+                cloudOwnerDeviceId: 'DEV_LOCAL',
+                activeDevices: [],
+                autoSyncEnabled: true,
+              }),
+              cloudConnectionStatus: 'CONNECTED',
+              cloudLastSyncAt: new Date().toISOString(),
+              errorMessage: undefined,
+            },
+          });
+        }
+      });
+    } else {
+      stopFirestoreRealtimeSync();
+    }
 
     if (!profile?.firmCloudAccount || profile.firmCloudAccount.cloudConnectionStatus === 'DISCONNECTED') {
       return () => {
@@ -279,38 +304,17 @@ export const App: React.FC = () => {
       };
     }
 
-    const runSync = async () => {
-      if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-      // When permanent Firestore live sync is active, skip legacy Render polling so stale Render restarts never overwrite live data
-      if (getFirestoreLiveStatus().status === 'LIVE') return;
-      try {
-        setIsSyncingCloud(true);
-        await syncFirmCloudVault(profile, handleSaveProfile);
-      } catch (err) {
-        console.error('Auto cloud sync error:', err);
-      } finally {
-        setIsSyncingCloud(false);
-      }
-    };
-
     const handleOnline = () => {
-      console.log('Internet reconnected. Reconnecting realtime sync...');
+      if (!isFirestoreAutoSyncEnabled()) return;
+      console.log('Internet reconnected. Reconnecting Firestore realtime sync...');
       void startFirestoreRealtimeSync(profile.firmId!, profile.securityPin || '1234', sessionRole);
-      runSync();
     };
 
     window.addEventListener('online', handleOnline);
 
-    const interval = setInterval(() => {
-      if (profile.firmCloudAccount?.autoSyncEnabled !== false) {
-        runSync();
-      }
-    }, 30000);
-
     return () => {
       cancelled = true;
       window.removeEventListener('online', handleOnline);
-      clearInterval(interval);
     };
   }, [profile?.firmCloudAccount?.cloudConnectionStatus, profile?.firmCloudAccount?.autoSyncEnabled, profile?.firmId, profile?.securityPin, activeSession?.role]);
 
@@ -350,19 +354,18 @@ export const App: React.FC = () => {
               let vault: any = null;
               try {
                 vault = await downloadVaultFromFirestore(upperFirm, pinParam, 'Owner');
-              } catch {
-                try {
+              } catch (ownerErr: any) {
+                const msg = String(ownerErr?.code || ownerErr?.message || '');
+                if (/permission-denied|PERMISSION_DENIED/i.test(msg)) {
                   vault = await downloadVaultFromFirestore(upperFirm, pinParam, 'Staff');
-                } catch {}
-              }
-              if (!vault) {
-                const res = await authenticateFirmOnCloud(upperFirm, pinParam);
-                vault = res.vault || (await downloadCloudVault(upperFirm));
+                } else {
+                  throw ownerErr;
+                }
               }
               if (vault) {
                 await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true });
               }
-            })().catch((err) => console.log('Direct firm param auth notice:', err));
+            })().catch((err) => console.log('Direct firm param Firestore auth notice:', err));
           }
         }
       }
@@ -821,9 +824,6 @@ export const App: React.FC = () => {
         payload: savedWorker,
         firmId: profile?.firmId,
       });
-      if (profile) {
-        syncFirmCloudVault(profile, handleSaveProfile).catch(() => {});
-      }
     }
   };
 
@@ -838,9 +838,6 @@ export const App: React.FC = () => {
         payload: existing,
         firmId: profile?.firmId,
       });
-      if (profile) {
-        syncFirmCloudVault(profile, handleSaveProfile).catch(() => {});
-      }
     }
   };
 

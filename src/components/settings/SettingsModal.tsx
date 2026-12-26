@@ -52,7 +52,7 @@ import {
 } from '../../utils/reminderTemplates';
 import { exportFullBackup, restoreFromBackup, sendBackupToEmail } from '../../utils/backupRestore';
 import { compressImage } from '../../utils/imageCompressor';
-import { connectGoogleDriveAccount, syncFirmCloudVault, validateGoogleClientId, DEFAULT_GOOGLE_CLIENT_ID, disconnectGoogleCloud } from '../../utils/googleDriveSync';
+import { connectGoogleDriveAccount, validateGoogleClientId, DEFAULT_GOOGLE_CLIENT_ID, disconnectGoogleCloud } from '../../utils/googleDriveSync';
 import { db, getOrCreateDeviceId } from '../../db/db';
 import { 
   initFirmOnCloud, 
@@ -67,7 +67,15 @@ import {
   checkCloudHealth,
   updateFirmPinOnCloud
 } from '../../utils/cloudSync';
-import { updateFirmPinOnFirestore } from '../../utils/firestoreRealtimeSync';
+import {
+  updateFirmPinOnFirestore,
+  startFirestoreRealtimeSync,
+  downloadVaultFromFirestore,
+  getFirestoreLiveStatus,
+  isFirestoreAutoSyncEnabled,
+  stopFirestoreRealtimeSync,
+} from '../../utils/firestoreRealtimeSync';
+import { getStoredSession } from '../../utils/userSession';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -365,9 +373,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         firmCloudAccount: updatedAccount,
       });
 
-      // Trigger initial sync
-      if (profile) {
-        await syncFirmCloudVault({ ...profile, firmId, firmCloudAccount: updatedAccount }, onSaveProfile);
+      // Reconnect permanent Firestore live sync (never calls legacy Render server)
+      if (profile && isFirestoreAutoSyncEnabled()) {
+        const role: 'Owner' | 'Staff' = getStoredSession().role === 'Owner' ? 'Owner' : 'Staff';
+        await startFirestoreRealtimeSync(firmId, profile.securityPin || '1234', role);
       }
 
       setCloudStatusMsg(`✓ Connected Google Cloud Account: ${res.email}`);
@@ -438,15 +447,14 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         firmCloudAccount: updatedAccount,
       });
 
-      if (profile) {
-        const syncRes = await syncFirmCloudVault({ ...profile, businessName: businessName || profile.businessName, firmId, firmCloudAccount: updatedAccount }, onSaveProfile);
-        if (syncRes.status === 'CONNECTED') {
-          setCloudStatusMsg('✓ Firm Cloud Sync is live! Accessible from iPhone and any web browser.');
-        } else {
-          setCloudStatusMsg(`⚠ Cloud initialized, but initial upload reported: ${syncRes.errorMessage || syncRes.status}`);
-        }
+      // Connect via permanent Firestore live sync (never calls legacy Render server)
+      const role: 'Owner' | 'Staff' = getStoredSession().role === 'Owner' ? 'Owner' : 'Staff';
+      const fsOk = await startFirestoreRealtimeSync(firmId, profile.securityPin || '1234', role);
+      if (fsOk) {
+        setCloudStatusMsg('✓ Permanent Live Cloud Sync is active (<1s across devices).');
       } else {
-        setCloudStatusMsg('✓ Firm Cloud Sync is live! Accessible from iPhone and any web browser.');
+        const st = getFirestoreLiveStatus();
+        setCloudStatusMsg(`⚠ Cloud saved, but live sync reported: ${st.detail || 'Check internet / quota'}. Local data is safe.`);
       }
       setTimeout(() => setCloudStatusMsg(null), 5000);
     } catch (err: any) {
@@ -468,29 +476,43 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
     setIsJoiningFirm(true);
     setCloudStatusMsg(null);
+    stopFirestoreRealtimeSync();
     try {
       const cleanFirmId = joinFirmId.trim().toUpperCase();
-      const res = await authenticateFirmOnCloud(cleanFirmId, joinPin.trim());
-      
-      let vault = res.vault;
-      if (!vault) {
-        vault = await downloadCloudVault(cleanFirmId);
-      }
-      if (!vault) {
-        throw new Error(`Firm ${cleanFirmId} was authenticated, but cloud vault could not be downloaded.`);
-      }
-      vault.firmId = vault.firmId || res.firmId || cleanFirmId;
+      let vault: any = null;
+      let resRole: 'Owner' | 'Staff' = 'Owner';
 
-      setCloudStatusMsg(`✓ Authenticated with ${res.firmName || cleanFirmId}! Hydrating business data...`);
+      // Permanent Firebase Firestore ONLY (never falls back to stale Render server)
+      try {
+        vault = await downloadVaultFromFirestore(cleanFirmId, joinPin.trim(), 'Owner');
+        resRole = 'Owner';
+      } catch (ownerErr: any) {
+        const msg = String(ownerErr?.code || ownerErr?.message || '');
+        if (/permission-denied|PERMISSION_DENIED/i.test(msg)) {
+          vault = await downloadVaultFromFirestore(cleanFirmId, joinPin.trim(), 'Staff');
+          resRole = 'Staff';
+        } else if (/resource-exhausted|quota|429/i.test(msg)) {
+          throw new Error('Cloud daily free read limit reached (resets at 1:30 PM IST). Your existing data is safe — try again after 1:30 PM IST or restore a backup file.');
+        } else {
+          throw ownerErr;
+        }
+      }
+
+      if (!vault) {
+        throw new Error(`Firm ${cleanFirmId} was not found in live cloud database.`);
+      }
+      vault.firmId = vault.firmId || cleanFirmId;
+      const resFirmName = vault.firmName || cleanFirmId;
+
+      setCloudStatusMsg(`✓ Authenticated with ${resFirmName}! Hydrating business data...`);
 
       const userSession = {
-        type: res.role === 'Owner' ? 'OWNER' : 'COWORKER',
-        id: res.workerId,
-        name: res.workerName || (res.role === 'Owner' ? `${res.firmName || cleanFirmId} (Admin)` : 'Staff'),
-        role: res.role || 'Owner',
+        type: resRole === 'Owner' ? 'OWNER' : 'COWORKER',
+        name: resRole === 'Owner' ? `${resFirmName} (Admin)` : 'Staff / Agent',
+        role: resRole === 'Owner' ? 'Owner' : 'Salesman',
       };
 
-      // Complete hydration: clear demo records, populate with downloaded vault, recompute balances, and reload
+      // Complete hydration: clear local records, populate with clean Firestore vault, recompute balances, and reload
       await hydrateDexieWithCloudVault(vault, { clearExisting: true, forceReload: true, userSession });
     } catch (err: any) {
       console.error('Join firm error:', err);
@@ -560,13 +582,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     setIsSyncingCloud(true);
     setCloudStatusMsg(null);
     try {
-      const res = await syncFirmCloudVault(profile, onSaveProfile);
-      if (res.status === 'CONNECTED') {
-        setCloudStatusMsg('✓ Cloud Synchronization complete! All records up to date.');
-      } else if (res.status === 'OFFLINE') {
-        setCloudStatusMsg('Device is currently offline. Changes are saved and queued for sync.');
+      if (!isFirestoreAutoSyncEnabled()) {
+        setCloudStatusMsg('⚠ Auto Sync is paused. Turn it ON in Staff Management to sync.');
+        return;
+      }
+      if (!profile.firmId) {
+        setCloudStatusMsg('⚠ No Firm ID configured yet.');
+        return;
+      }
+      const role: 'Owner' | 'Staff' = getStoredSession().role === 'Owner' ? 'Owner' : 'Staff';
+      const fsOk = await startFirestoreRealtimeSync(profile.firmId, profile.securityPin || '1234', role);
+      const st = getFirestoreLiveStatus();
+      if (fsOk && st.status !== 'ERROR') {
+        setCloudStatusMsg('✓ Live Cloud Sync Active (<1s across devices).');
       } else {
-        setCloudStatusMsg(`⚠ Sync failed: ${res.errorMessage || 'Check internet / server status.'}`);
+        const isQuota = /resource-exhausted|quota|429/i.test(st.detail || '');
+        setCloudStatusMsg(
+          isQuota
+            ? '⚠ Cloud daily free read limit reached (resets 1:30 PM IST). Your local data is safe.'
+            : `⚠ Live Cloud sync error: ${st.detail || 'Check internet'}. Local data is safe.`
+        );
       }
       setTimeout(() => setCloudStatusMsg(null), 6000);
     } catch (err: any) {

@@ -16,7 +16,7 @@ import {
 } from 'lucide-react';
 import { BusinessProfile, CoWorker } from '../../types';
 import { UserSession } from '../../utils/userSession';
-import { authenticateFirmOnCloud, downloadCloudVault, hydrateDexieWithCloudVault } from '../../utils/cloudSync';
+import { hydrateDexieWithCloudVault } from '../../utils/cloudSync';
 import { downloadVaultFromFirestore, stopFirestoreRealtimeSync } from '../../utils/firestoreRealtimeSync';
 
 interface MobileLoginScreenProps {
@@ -71,48 +71,26 @@ export const MobileLoginScreen: React.FC<MobileLoginScreenProps> = ({
       let resWorkerId: any = undefined;
       let resWorkerName: string | undefined = undefined;
 
-      // 1. PRIMARY: Permanent real-time Firebase Firestore database (try Owner PIN first, then Staff PIN)
+      // Permanent real-time Firebase Firestore database ONLY (try Owner PIN first, then Staff PIN).
+      // Never falls back to legacy Render server so stale snapshots can never overwrite clean accounts.
       try {
-        try {
-          vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Owner');
-          resRole = 'Owner';
-        } catch (ownerErr: any) {
-          const msg = String(ownerErr?.code || ownerErr?.message || '');
-          if (/permission-denied|PERMISSION_DENIED/i.test(msg)) {
-            vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Staff');
-            resRole = 'Staff';
-          } else {
-            throw ownerErr;
-          }
+        vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Owner');
+        resRole = 'Owner';
+      } catch (ownerErr: any) {
+        const msg = String(ownerErr?.code || ownerErr?.message || '');
+        if (/permission-denied|PERMISSION_DENIED/i.test(msg)) {
+          vault = await downloadVaultFromFirestore(cleanFirmId, cloudPin.trim(), 'Staff');
+          resRole = 'Staff';
+        } else if (/resource-exhausted|quota|429/i.test(msg)) {
+          throw new Error('Cloud daily free read limit reached (resets at 1:30 PM IST). Your existing data is safe — try again after 1:30 PM IST or restore a backup file.');
+        } else {
+          throw ownerErr;
         }
-        if (vault) {
-          resFirmName = vault.firmName || resFirmName;
-          // Best-effort Render auth in background only for Owner compatibility
-          if (resRole === 'Owner') {
-            authenticateFirmOnCloud(cleanFirmId, cloudPin.trim()).catch(() => {});
-          }
-        }
-      } catch (fsErr: any) {
-        console.warn('[JoinFirm] Firestore primary join fallback to Render:', fsErr?.message || fsErr);
       }
-
-      // 2. FALLBACK: Render server (e.g., if joining a firm not yet migrated to Firestore)
       if (!vault) {
-        setCloudJoinMsg('Connecting to backup cloud server...');
-        const res = await authenticateFirmOnCloud(cleanFirmId, cloudPin.trim());
-        vault = res.vault;
-        if (!vault) {
-          vault = await downloadCloudVault(res.firmId || cleanFirmId);
-        }
-        if (!vault) {
-          throw new Error('Firm authenticated, but could not download firm data.');
-        }
-        vault.firmId = vault.firmId || res.firmId || cleanFirmId;
-        resFirmName = res.firmName || resFirmName;
-        resRole = res.role === 'Owner' ? 'Owner' : 'Staff';
-        resWorkerId = res.workerId;
-        resWorkerName = res.workerName;
+        throw new Error('Firm not found in live cloud database. Check Firm ID and PIN.');
       }
+      resFirmName = vault.firmName || resFirmName;
 
       vault.firmId = vault.firmId || cleanFirmId;
       setCloudJoinMsg(`✓ Authenticated with ${resFirmName}! Hydrating business data...`);
